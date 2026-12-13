@@ -59,15 +59,14 @@ function render() {
   listEl.innerHTML = clips.map((c, i) => `
     <li data-id="${c.id}">
       <span class="num">${i + 1}</span>
-      <span class="thumb">${c.thumb ? `<img src="${c.thumb}" alt="">` : ''}</span>
+      <span class="thumb" data-grip>${c.thumb ? `<img src="${c.thumb}" alt="">` : ''}</span>
       <span class="meta">
         <span class="name">${esc(c.name)}</span>
         <span class="sub">${c.err ? '<b class="err">' + esc(c.err) + '</b>' : c.dur != null ? c.dur.toFixed(1) + ' 秒' : '読み込み中…'}</span>
       </span>
       <span class="btns">
-        <button class="ic" data-act="up" aria-label="上へ" ${i === 0 ? 'disabled' : ''}>↑</button>
-        <button class="ic" data-act="down" aria-label="下へ" ${i === clips.length - 1 ? 'disabled' : ''}>↓</button>
         <button class="ic" data-act="del" aria-label="削除">×</button>
+        <span class="ic grip" data-grip aria-hidden="true">≡</span>
       </span>
     </li>`).join('');
   $('#empty').hidden = clips.length > 0;
@@ -80,11 +79,58 @@ listEl.addEventListener('click', (e) => {
   const id = +b.closest('li').dataset.id;
   const i = clips.findIndex((c) => c.id === id);
   const act = b.dataset.act;
-  if (act === 'up' && i > 0) [clips[i - 1], clips[i]] = [clips[i], clips[i - 1]];
-  if (act === 'down' && i < clips.length - 1) [clips[i + 1], clips[i]] = [clips[i], clips[i + 1]];
   if (act === 'del') clips.splice(i, 1);
   render();
 });
+
+
+// ---------- ドラッグで並べ替え（指でもマウスでも） ----------
+let drag = null;
+listEl.addEventListener('pointerdown', (e) => {
+  const grip = e.target.closest('[data-grip]');
+  if (!grip || drag) return;
+  const li = grip.closest('li');
+  const items = [...listEl.children];
+  const from = items.indexOf(li);
+  const rects = items.map((el) => el.getBoundingClientRect());
+  e.preventDefault();
+  li.setPointerCapture(e.pointerId);
+  li.classList.add('dragging');
+  drag = { li, items, from, to: from, rects, y0: e.clientY, id: e.pointerId };
+});
+listEl.addEventListener('pointermove', (e) => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const { li, items, from, rects } = drag;
+  const dy = e.clientY - drag.y0;
+  li.style.transform = `translateY(${dy}px)`;
+  // 掴んだ行の中心がどこにあるかで、行き先を決める
+  const mid = rects[from].top + rects[from].height / 2 + dy;
+  let to = 0;
+  for (let k = 0; k < rects.length; k++) {
+    if (k !== from && mid > rects[k].top + rects[k].height / 2) to++;
+  }
+  drag.to = to;
+  const step = rects[from].height + 8;
+  items.forEach((el, k) => {
+    if (k === from) return;
+    let shift = 0;
+    if (from < to && k > from && k <= to) shift = -step;
+    if (from > to && k < from && k >= to) shift = step;
+    el.style.transform = shift ? `translateY(${shift}px)` : '';
+  });
+});
+function endDrag(e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  const { from, to } = drag;
+  drag = null;
+  if (from !== to) {
+    const [c] = clips.splice(from, 1);
+    clips.splice(to, 0, c);
+  }
+  render();
+}
+listEl.addEventListener('pointerup', endDrag);
+listEl.addEventListener('pointercancel', endDrag);
 
 $('#pick').addEventListener('change', (e) => {
   addFiles([...e.target.files]);
