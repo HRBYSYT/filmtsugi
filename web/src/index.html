@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>フィルム継ぎ</title>
+<meta name="claude:search" content="8mmフィルム風の動画を何本も並べて、1本のフィルムのように繋いで書き出すツール。繋ぎ目では、上下に見えている隣のコマが前後の映像になる。動画は端末の中だけで処理され、どこにも送られない。">
+<meta name="theme-color" content="#14110f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="フィルム継ぎ">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<style>
+:root{--bg:#14110f;--ink:#f3eadf;--dim:#a89b8c;--card:#211c18;--line:#3a322b;--acc:#e8862e}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 -apple-system,"Hiragino Sans","Noto Sans JP",system-ui,sans-serif;overflow-x:clip;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) calc(env(safe-area-inset-bottom) + 24px) env(safe-area-inset-left)}
+main{max-width:640px;margin:0 auto;padding:0 16px}
+header{position:relative;padding:28px 0 20px}
+.strip{display:flex;gap:10px;height:76px;margin:0 -16px 18px;padding:0 16px;background:#0b0908;align-items:center;overflow:hidden}
+.strip i{flex:none;width:96px;height:58px;border-radius:7px;background:linear-gradient(160deg,#c9873f,#7a4a22)}
+.strip i:nth-child(2n){background:linear-gradient(160deg,#d9cbb4,#8f7f68)}
+.strip i:nth-child(3n){background:linear-gradient(160deg,#5b7fb0,#c9873f)}
+h1{font-size:34px;line-height:1.05;margin:0 0 8px;letter-spacing:.02em}
+.lead{margin:0;color:var(--dim)}
+section{margin:22px 0}
+h2{font-size:15px;margin:0 0 10px;color:var(--dim);font-weight:600}
+ol{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+li{display:grid;grid-template-columns:22px 72px 1fr auto;gap:10px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px}
+.num{color:var(--acc);font-weight:700;text-align:center}
+.thumb{width:72px;aspect-ratio:4/3;border-radius:6px;background:#0b0908;overflow:hidden}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.meta{display:grid}
+.name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px}
+.sub{font-size:13px;color:var(--dim)}
+.err{color:#ff8a7a;font-weight:500}
+.btns{display:flex;gap:2px}
+button,.add{font:inherit;color:inherit;border:0;cursor:pointer}
+.ic{width:36px;height:44px;border-radius:8px;background:transparent;font-size:18px;color:var(--ink)}
+.ic:disabled{opacity:.25}
+.ic:active{background:var(--line)}
+#empty{color:var(--dim);border:1px dashed var(--line);border-radius:12px;padding:22px;text-align:center;margin:0}
+.add{display:flex;align-items:center;justify-content:center;gap:8px;min-height:52px;border-radius:12px;background:var(--card);border:1px solid var(--line);margin-top:10px;font-weight:600}
+.add input{position:absolute;width:1px;height:1px;opacity:0}
+.add:focus-within,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.opt{display:flex;gap:10px;align-items:flex-start;font-size:14px;color:var(--dim);padding:6px 2px}
+.opt input{width:22px;height:22px;margin:0;accent-color:var(--acc);flex:none}
+.go{width:100%;min-height:56px;border-radius:14px;background:var(--acc);color:#1a0f05;font-size:18px;font-weight:700}
+.go:disabled{background:#4a3e33;color:#8d7f70}
+.prog{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:14px}
+#bar{height:100%;width:0;background:var(--acc);transition:width .2s}
+#status{font-size:14px;color:var(--dim);margin:8px 0 0;min-height:1.5em}
+video{width:100%;border-radius:12px;background:#000;display:block}
+.save{width:100%;min-height:52px;border-radius:12px;background:var(--ink);color:var(--bg);font-weight:700;margin-top:10px}
+details{font-size:14px;color:var(--dim);border-top:1px solid var(--line);padding-top:14px}
+summary{cursor:pointer;color:var(--ink);min-height:32px}
+details li{display:list-item;background:none;border:0;padding:0}
+details ul{padding-left:1.2em;margin:8px 0}
+@media(prefers-reduced-motion:reduce){#bar{transition:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="strip" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+  <h1>フィルム継ぎ</h1>
+  <p class="lead">8mm風の動画を並べて、1本のフィルムみたいに繋ぎます。動画はこのiPhoneの中だけで処理します。</p>
+</header>
+
+<section>
+  <h2>繋ぐ動画（上から順に）</h2>
+  <ol id="list"></ol>
+  <p id="empty">まだ動画がありません。2本以上追加してください。</p>
+  <label class="add">＋ 動画を追加
+    <input id="pick" type="file" accept="video/*,.mov,.mp4" multiple>
+  </label>
+</section>
+
+<section>
+  <label class="opt"><input id="swap" type="checkbox">
+    <span>フィルムの流れを逆にする（繋ぎ目で、次の映像を下ではなく上のコマに見せる）</span></label>
+  <button id="go" class="go" disabled>繋げる</button>
+  <div class="prog"><div id="bar"></div></div>
+  <p id="status"></p>
+</section>
+
+<section id="result" hidden>
+  <h2>できあがり</h2>
+  <video id="video" controls playsinline loop></video>
+  <button id="save" class="save">保存する（共有 → ビデオを保存）</button>
+</section>
+
+<details>
+  <summary>使い方のコツ</summary>
+  <ul>
+    <li>Dehancerなどで「フィルムの枠と上下のコマが見える」設定で書き出した動画を使ってください。</li>
+    <li>写真アプリから選ぶとiPhoneが動画を圧縮することがあります。画質を保ちたいときは、先に「ファイル」に保存してから「ブラウズ」で選んでください。</li>
+    <li>ホーム画面に追加すると、次からは電波がなくても使えます。</li>
+    <li>動画の大きさは1本目に合わせます。</li>
+  </ul>
+</details>
+</main>
+<script>/*APP*/</script>
+</body>
+</html>
