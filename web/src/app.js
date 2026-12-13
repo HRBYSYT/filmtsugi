@@ -9,6 +9,7 @@ const clips = []; // {id, file, name, thumb, dur}
 let nextId = 1;
 let resultBlob = null;
 let resultUrl = null;
+let resultName = 'Dehancer.mp4';
 
 const listEl = $('#list');
 const goBtn = $('#go');
@@ -33,6 +34,7 @@ async function addFiles(files) {
       if (!vt) throw new Error('映像トラックがありません');
       if (!(await vt.canDecode())) throw new Error('この端末では読めない形式です');
       c.dur = await vt.computeDuration();
+      c.shot = await shotDate(input, file);
       const sink = new CanvasSink(vt, { width: 240 });
       const w = await sink.getCanvas(await vt.getFirstTimestamp());
       c.thumb = await toDataURL(w.canvas);
@@ -41,6 +43,37 @@ async function addFiles(files) {
     }
     render();
   }
+}
+
+
+// ---------- 撮影日 ----------
+// 1) 動画の中の撮影日時（撮った場所の日付のまま） 2) ファイル名の dehancer-<ミリ秒>
+// 3) 動画の作成日時 4) ファイルの更新日時
+async function shotDate(input, file) {
+  const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  try {
+    const tags = await input.getMetadataTags();
+    const cd = tags.raw && tags.raw['com.apple.quicktime.creationdate'];
+    const m = typeof cd === 'string' && cd.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+    const fm = file.name.match(/(\d{13})/);
+    if (fm) {
+      const d = new Date(+fm[1]);
+      if (d.getFullYear() > 2000 && d.getFullYear() < 2100) return ymd(d);
+    }
+    if (tags.date instanceof Date && !isNaN(tags.date) && tags.date.getFullYear() > 1971) return ymd(tags.date);
+  } catch (e) { /* 読めなければ次へ */ }
+  return file.lastModified ? ymd(new Date(file.lastModified)) : null;
+}
+
+// いちばん多い撮影日（同数なら早い日）→ Dehancer_YYMMDD
+function outputName() {
+  const count = {};
+  for (const c of clips) if (c.shot) count[c.shot] = (count[c.shot] || 0) + 1;
+  const days = Object.keys(count).sort((a, b) => count[b] - count[a] || (a < b ? -1 : 1));
+  const d = days[0];
+  if (!d) return 'Dehancer.mp4';
+  return 'Dehancer_' + d.slice(2, 4) + d.slice(5, 7) + d.slice(8, 10) + '.mp4';
 }
 
 async function toDataURL(cv) {
@@ -62,7 +95,7 @@ function render() {
       <span class="thumb" data-grip>${c.thumb ? `<img src="${c.thumb}" alt="">` : ''}</span>
       <span class="meta">
         <span class="name">${esc(c.name)}</span>
-        <span class="sub">${c.err ? '<b class="err">' + esc(c.err) + '</b>' : c.dur != null ? c.dur.toFixed(1) + ' 秒' : '読み込み中…'}</span>
+        <span class="sub">${c.err ? '<b class="err">' + esc(c.err) + '</b>' : c.dur != null ? c.dur.toFixed(1) + ' 秒' + (c.shot ? ' ・ ' + c.shot.replace(/-/g, '/') + ' 撮影' : '') : '読み込み中…'}</span>
       </span>
       <span class="btns">
         <button class="ic" data-act="del" aria-label="削除">×</button>
@@ -315,6 +348,8 @@ async function stitch(swap) {
   resultBlob = new Blob([out.target.buffer], { type: 'video/mp4' });
   resultUrl = URL.createObjectURL(resultBlob);
   $('#video').src = resultUrl;
+  resultName = outputName();
+  $('#outname').textContent = resultName;
   resultEl.hidden = false;
   setStatus(
     (filmOK ? '完成しました。' : '完成しました（フィルムのコマ枠が見つからなかったので、普通に繋ぎました）。') +
@@ -352,7 +387,7 @@ function drawNeighbor(ctx, W, H, pitch, it, cur, nb, nba, where) {
 // ---------- 保存 ----------
 $('#save').addEventListener('click', async () => {
   if (!resultBlob) return;
-  const name = 'film-' + new Date().toLocaleString('sv').replace(/[^0-9]/g, '').slice(0, 12) + '.mp4';
+  const name = resultName;
   const file = new File([resultBlob], name, { type: 'video/mp4' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
