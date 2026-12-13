@@ -76,7 +76,7 @@ details ul{padding-left:1.2em;margin:8px 0}
   <h2>繋ぐ動画（上から順に）</h2>
   <p class="hint">≡ かサムネイルを押したまま上下に動かすと、順番を入れ替えられます。</p>
   <ol id="list"></ol>
-  <p id="empty">まだ動画がありません。2本以上追加してください。</p>
+  <p id="empty">まだ動画がありません。1本なら1コマずらしだけ、2本以上なら繋げます。</p>
   <label class="add">＋ 動画を追加
     <input id="pick" type="file" accept="video/*,.mov,.mp4" multiple>
   </label>
@@ -87,6 +87,7 @@ details ul{padding-left:1.2em;margin:8px 0}
     <span>上下に見えるコマを1コマずつずらす（本物のフィルムのように、上に前のコマ・下に次のコマが見える。全体の最初と最後の1コマは消えます）</span></label>
   <label class="opt"><input id="swap" type="checkbox">
     <span>フィルムの流れを逆にする（次のコマを下ではなく上に見せる）</span></label>
+  <p id="singlehint" class="hint" hidden>動画が1本のときは、「1コマずつずらす」をオンにすると書き出せます。</p>
   <button id="go" class="go" disabled>繋げる</button>
   <div class="prog"><div id="bar"></div></div>
   <p id="status"></p>

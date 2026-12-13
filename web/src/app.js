@@ -103,7 +103,12 @@ function render() {
       </span>
     </li>`).join('');
   $('#empty').hidden = clips.length > 0;
-  goBtn.disabled = clips.length < 2 || clips.some((c) => c.err || c.dur == null);
+  const single = clips.length === 1;
+  const shiftOn = $('#shift').checked;
+  // 1本だけのときは「1コマずらし」だけをする
+  goBtn.textContent = single ? '1コマずらす' : '繋げる';
+  goBtn.disabled = clips.length === 0 || (single && !shiftOn) || clips.some((c) => c.err || c.dur == null);
+  $('#singlehint').hidden = !(single && !shiftOn);
 }
 
 listEl.addEventListener('click', (e) => {
@@ -165,6 +170,8 @@ function endDrag(e) {
 listEl.addEventListener('pointerup', endDrag);
 listEl.addEventListener('pointercancel', endDrag);
 
+$('#shift').addEventListener('change', render);
+
 $('#pick').addEventListener('change', (e) => {
   addFiles([...e.target.files]);
   e.target.value = '';
@@ -224,7 +231,7 @@ async function run() {
     console.error(e);
     setStatus('エラー: ' + (e.message || e), 0);
   }
-  goBtn.disabled = false;
+  render();
 }
 
 async function stitch(swap, shift) {
@@ -378,7 +385,7 @@ async function stitch(swap, shift) {
   $('#outname').textContent = resultName;
   resultEl.hidden = false;
   setStatus(
-    (filmOK ? '完成しました。' : '完成しました（フィルムのコマ枠が見つからなかったので、普通に繋ぎました）。') +
+    (filmOK ? '完成しました。' : inputs.length === 1 ? 'フィルムのコマ枠が見つからなかったので、ずらせませんでした（元の動画のままです）。' : '完成しました（フィルムのコマ枠が見つからなかったので、普通に繋ぎました）。') +
     (hasAudio && !acodec ? ' この端末では音声を書き出せないため、音なしです。' : ''), 1);
   resultEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
