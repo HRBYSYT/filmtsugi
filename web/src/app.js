@@ -611,7 +611,7 @@ async function stitch(swap, shift) {
           top = trackTop(rowProfile(cv, W, H, scratch), H, pitch, bases[ci], wide ? bases[ci] : lastTop);
           lastTop = top;
         }
-        last = { cv, d, ci, top, black: filmOK && top != null ? gapColor(cv, W, top, smallCv) : null };
+        last = { cv, d, ci, top, black: filmOK && top != null ? gapColor(cv, W, H, smallCv) : null };
         yield last;
       }
     }
@@ -713,15 +713,15 @@ function matchBlack(ctx, y, W, h, shift) {
   for (let i = 0; i < d.length; i += 4) { d[i] += r; d[i + 1] += g; d[i + 2] += b; } // Uint8Clamped なので 0〜255 に収まる
   ctx.putImageData(img, 0, y);
 }
-// 隙間の真ん中あたりの色（＝そのコマの黒の色味）
-function gapColor(cv, W, top, small) {
-  if (small.width !== 64) { small.width = 64; small.height = 4; }
+// そのコマの黒の色味：Dehancer の右端の余白は一面ベタの黒なので、その中央値を使う
+function gapColor(cv, W, H, small) {
+  if (small.width !== 8) { small.width = 8; small.height = 96; }
   const c = small.getContext('2d', { willReadFrequently: true });
-  c.drawImage(cv, Math.round(W * 0.3), Math.round(top) - 2, Math.round(W * 0.5), 4, 0, 0, 64, 4);
-  const d = c.getImageData(0, 0, 64, 4).data;
-  const m = [0, 0, 0];
-  for (let i = 0; i < d.length; i += 4) { m[0] += d[i]; m[1] += d[i + 1]; m[2] += d[i + 2]; }
-  return m.map((v) => v / (d.length / 4));
+  c.drawImage(cv, Math.round(W * 0.935), 0, Math.round(W * 0.05), H, 0, 0, 8, 96);
+  const d = c.getImageData(0, 0, 8, 96).data;
+  const ch = [[], [], []];
+  for (let i = 0; i < d.length; i += 4) { ch[0].push(d[i]); ch[1].push(d[i + 1]); ch[2].push(d[i + 2]); }
+  return ch.map((v) => { v.sort((x, y) => x - y); return v[v.length >> 1]; });
 }
 const blackShift = (cur, nb) => cur.black && nb.black ? [0, 1, 2].map((k) => Math.round(cur.black[k] - nb.black[k])) : null;
 
