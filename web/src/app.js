@@ -484,19 +484,30 @@ async function stitch(swap, shift) {
   // 全クリップのコマを1本のフィルムとして順に流す。使い回すキャンバスは4枚
   const pool = Array.from({ length: 4 }, () => { const c = document.createElement('canvas'); c.width = W; c.height = H; return c; });
   let pi = 0;
-  let lastTop = null;
+  let lastTop = null, lastSig = null, last = null, dropped = 0;
+  const sigCv = document.createElement('canvas');
   async function* stream() {
     for (let ci = 0; ci < inputs.length; ci++) {
       const sink = new CanvasSink(inputs[ci].vt, { width: W, height: H, fit: 'cover', poolSize: 2 });
       for await (const wc of sink.canvases()) {
+        const d = wc.duration > 0 ? wc.duration : 1 / 30;
+        // 写真アプリが30fpsなどに変換すると、同じコマが続く。
+        // 同じコマは捨てて、直前のコマを長く見せる（元のコマ送りに戻す）
+        const sig = signature(wc.canvas, W, H, sigCv);
+        if (lastSig && last && last.ci === ci && sameFrame(sig, lastSig)) {
+          last.d += d;
+          dropped++;
+          continue;
+        }
+        lastSig = sig;
         const cv = pool[pi++ % pool.length];
         cv.getContext('2d').drawImage(wc.canvas, 0, 0, W, H);
-        const d = wc.duration > 0 ? wc.duration : 1 / 30;
         let a = filmOK ? analyze(cv, W, H, scratch) : {};
         // 隙間が見つからないコマは、直前のコマの位置を使う
         if (a.top == null || (a.bottom != null && Math.abs(a.bottom - a.top - pitch) > pitch * 0.05)) a = { top: lastTop };
         else lastTop = a.top;
-        yield { cv, d, ci, top: a.top };
+        last = { cv, d, ci, top: a.top };
+        yield last;
       }
     }
   }
@@ -519,7 +530,7 @@ async function stitch(swap, shift) {
   };
   let prev = null, cur = null;
   for await (const f of stream()) {
-    seen += f.d;
+    seen = t + (cur ? cur.d : 0) + f.d;
     if (cur) {
       if (prev || !doShift) await emit(prev, cur, f);
       else if (feeder && !skippedHead) {
@@ -547,6 +558,25 @@ async function stitch(swap, shift) {
     (filmOK ? '完成しました。' : inputs.length === 1 ? 'フィルムのコマ枠が見つからなかったので、ずらせませんでした（元の動画のままです）。' : '完成しました（フィルムのコマ枠が見つからなかったので、普通に繋ぎました）。') +
     (hasAudio && !acodec ? ' この端末では音声を書き出せないため、音なしです。' : ''), 1);
   resultEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+
+// ---------- 同じコマが続いているかを見る ----------
+// 真ん中あたりの 128x96 を縮めずにそのまま見る（フィルムの粒子はコマごとに違うので、本当に別のコマなら必ず差が出る）
+function signature(src, W, H, cv) {
+  const w = 128, h = 96;
+  if (cv.width !== w) { cv.width = w; cv.height = h; }
+  const c = cv.getContext('2d', { willReadFrequently: true });
+  c.drawImage(src, Math.round(W / 2 - w / 2), Math.round(H / 2 - h / 2), w, h, 0, 0, w, h);
+  const d = c.getImageData(0, 0, w, h).data;
+  const g = new Uint8Array(w * h);
+  for (let i = 0; i < g.length; i++) g[i] = d[i * 4 + 1];
+  return g;
+}
+function sameFrame(a, b) {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+  return sum / a.length < 1.5;
 }
 
 // 今のコマの「上の隙間の中心」より上を、上のコマの「下の隙間の中心」より上で置き換える
