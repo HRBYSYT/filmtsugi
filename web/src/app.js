@@ -38,6 +38,7 @@ async function addFiles(files) {
       const sink = new CanvasSink(vt, { width: 240 });
       const w = await sink.getCanvas(await vt.getFirstTimestamp());
       c.thumb = await toDataURL(w.canvas);
+      input.dispose();
     } catch (e) {
       c.err = e.message || String(e);
     }
@@ -271,7 +272,7 @@ onmessage = async (e) => {
   try {
     if (m.t === 'open') {
       const root = await navigator.storage.getDirectory();
-      for await (const name of root.keys()) if (name.endsWith('.mp4')) { try { await root.removeEntry(name); } catch (_) {} }
+      try { await root.removeEntry(m.name); } catch (_) {}
       const fh = await root.getFileHandle(m.name, { create: true });
       h = await fh.createSyncAccessHandle();
       h.truncate(0);
@@ -286,44 +287,65 @@ onmessage = async (e) => {
   }
 };`;
 
-async function openDiskWriter(name) {
-  if (!navigator.storage || !navigator.storage.getDirectory || typeof Worker === 'undefined') return null;
+// 方法1: Worker から同期書き込み（Safari 16 以降）
+// 方法2: メインスレッドから createWritable（使える端末のみ）
+// どちらも駄目ならメモリにためる（長い動画は落ちる可能性あり）
+const TMP = 'filmtsugi-out.mp4';
+async function openDiskWriter() {
+  if (!navigator.storage || !navigator.storage.getDirectory) return null;
+  const fileOf = async () => (await (await navigator.storage.getDirectory()).getFileHandle(TMP)).getFile();
+  const target = (writable) => new StreamTarget(writable, { chunked: true, chunkSize: 4 * 1024 * 1024 });
+  if (typeof Worker !== 'undefined') {
+    let w = null;
+    try {
+      const url = URL.createObjectURL(new Blob([WRITER_SRC], { type: 'text/javascript' }));
+      w = new Worker(url);
+      URL.revokeObjectURL(url);
+      let seq = 0;
+      const waits = new Map();
+      w.onmessage = (e) => {
+        const p = waits.get(e.data.id);
+        waits.delete(e.data.id);
+        if (p) e.data.err ? p.reject(new Error(e.data.err)) : p.resolve();
+      };
+      w.onerror = (e) => { for (const p of waits.values()) p.reject(new Error(e.message || 'worker error')); waits.clear(); };
+      const call = (msg, transfer) => new Promise((resolve, reject) => {
+        const id = ++seq;
+        waits.set(id, { resolve, reject });
+        w.postMessage({ ...msg, id }, transfer || []);
+      });
+      await call({ t: 'open', name: TMP });
+      return {
+        mode: 'storage',
+        target: target(new WritableStream({
+          write(chunk) {
+            const copy = chunk.data.slice();
+            return call({ t: 'write', data: copy, pos: chunk.position }, [copy.buffer]);
+          },
+        })),
+        async finish() { await call({ t: 'close' }); w.terminate(); return fileOf(); },
+      };
+    } catch (e) {
+      console.warn('worker writer failed', e);
+      if (w) w.terminate();
+    }
+  }
   try {
-    const url = URL.createObjectURL(new Blob([WRITER_SRC], { type: 'text/javascript' }));
-    const w = new Worker(url);
-    URL.revokeObjectURL(url);
-    let seq = 0;
-    const waits = new Map();
-    w.onmessage = (e) => {
-      const p = waits.get(e.data.id);
-      waits.delete(e.data.id);
-      if (p) e.data.err ? p.reject(new Error(e.data.err)) : p.resolve();
-    };
-    const call = (msg, transfer) => new Promise((resolve, reject) => {
-      const id = ++seq;
-      waits.set(id, { resolve, reject });
-      w.postMessage({ ...msg, id }, transfer || []);
-    });
-    await call({ t: 'open', name });
-    const writable = new WritableStream({
-      write(chunk) {
-        const copy = chunk.data.slice();
-        return call({ t: 'write', data: copy, pos: chunk.position }, [copy.buffer]);
-      },
-    });
+    const root = await navigator.storage.getDirectory();
+    try { await root.removeEntry(TMP); } catch (_) {}
+    const fh = await root.getFileHandle(TMP, { create: true });
+    const ws = await fh.createWritable();
     return {
-      target: new StreamTarget(writable, { chunked: true, chunkSize: 4 * 1024 * 1024 }),
-      async finish() {
-        await call({ t: 'close' });
-        w.terminate();
-        const root = await navigator.storage.getDirectory();
-        return (await root.getFileHandle(name)).getFile();
-      },
+      mode: 'storage2',
+      target: target(new WritableStream({
+        write(chunk) { return ws.write({ type: 'write', position: chunk.position, data: chunk.data }); },
+      })),
+      async finish() { await ws.close(); return fileOf(); },
     };
   } catch (e) {
-    console.warn('OPFS not available', e);
-    return null;
+    console.warn('createWritable failed', e);
   }
+  return null;
 }
 
 // ---------- 音声: 映像の進みに合わせて少しずつ取り出す ----------
@@ -426,7 +448,8 @@ async function stitch(swap, shift) {
   resultName = outputName();
   const vcodec = await getFirstEncodableVideoCodec(['avc', 'hevc'], { width: W, height: H });
   if (!vcodec) throw new Error('この端末では動画を書き出せません');
-  const disk = await openDiskWriter(resultName);
+  const disk = await openDiskWriter();
+  const where = disk ? '' : '（メモリで処理中：長い動画は落ちることがあります）';
   const out = new Output({
     format: new Mp4OutputFormat({ fastStart: disk ? false : 'in-memory' }),
     target: disk ? disk.target : new BufferTarget(),
@@ -491,7 +514,8 @@ async function stitch(swap, shift) {
     await vsrc.add(t, cur.d);
     t += cur.d;
     if (feeder && t - audioT >= 0.5) await pushAudio(t);
-    setStatus(`映像 ${cur.ci + 1}/${inputs.length} を処理中…`, Math.min(0.98, seen / totalDur));
+    setStatus(`映像 ${cur.ci + 1}/${inputs.length} を処理中… ${Math.round(seen)}/${Math.round(totalDur)} 秒${where}`, Math.min(0.98, seen / totalDur));
+    note({ at: Math.round(seen), total: Math.round(totalDur), mode: disk ? disk.mode : 'memory', stage: 'encode' });
   };
   let prev = null, cur = null;
   for await (const f of stream()) {
@@ -510,8 +534,11 @@ async function stitch(swap, shift) {
   if (feeder) await pushAudio(t);
 
   setStatus('書き出し中…', 0.99);
+  note({ at: Math.round(seen), total: Math.round(totalDur), mode: disk ? disk.mode : 'memory', stage: 'finalize' });
   await out.finalize();
   resultBlob = disk ? await disk.finish() : new Blob([out.target.buffer], { type: 'video/mp4' });
+  for (const it of inputs) it.input.dispose();
+  note(null);
   resultUrl = URL.createObjectURL(resultBlob);
   $('#video').src = resultUrl;
   $('#outname').textContent = resultName;
@@ -550,7 +577,29 @@ $('#save').addEventListener('click', async () => {
   document.body.appendChild(a); a.click(); a.remove();
 });
 
+// ---------- 落ちたときの記録（次に開いたときに表示する） ----------
+let lastNote = 0;
+function note(v) {
+  try {
+    if (v === null) { localStorage.removeItem('filmtsugi-run'); return; }
+    const now = Date.now();
+    if (v.stage === 'encode' && now - lastNote < 1000) return;
+    lastNote = now;
+    localStorage.setItem('filmtsugi-run', JSON.stringify(v));
+  } catch (e) { /* 保存できなくても続ける */ }
+}
+function showCrashNote() {
+  try {
+    const v = JSON.parse(localStorage.getItem('filmtsugi-run') || 'null');
+    if (!v) return;
+    localStorage.removeItem('filmtsugi-run');
+    const mode = { storage: 'ストレージ', storage2: 'ストレージ(2)', memory: 'メモリ' }[v.mode] || v.mode;
+    setStatus(`前回の書き出しは途中で止まったようです（${v.stage === 'finalize' ? '最後の仕上げ中' : v.at + ' / ' + v.total + ' 秒のところ'}・保存先: ${mode}）。`, 0);
+  } catch (e) { /* 何もしない */ }
+}
+
 render();
+showCrashNote();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
