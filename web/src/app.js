@@ -554,6 +554,7 @@ async function stitch(swap, shift) {
   $('#video').src = resultUrl;
   $('#outname').textContent = `${resultName}（${(resultBlob.size / 1e6).toFixed(0)} MB）`;
   $('#restored').hidden = true;
+  updateSaveButtons();
   try { localStorage.setItem('filmtsugi-last', JSON.stringify(disk ? { name: resultName, size: resultBlob.size } : null)); } catch (e) {}
   resultEl.hidden = false;
   setStatus(
@@ -612,8 +613,18 @@ function unloadPreview() {
 function reloadPreview() {
   if (resultUrl) $('#video').src = resultUrl;
 }
+// これより大きいと、共有シートに渡した瞬間にSafariが落ちることがある
+const SHARE_LIMIT = 200 * 1e6;
+function updateSaveButtons() {
+  const big = resultBlob && resultBlob.size > SHARE_LIMIT;
+  $('#save').hidden = !!big;
+  $('#bignote').hidden = !big;
+  $('#download').textContent = big ? 'ファイルに保存' : 'ファイルに保存（大きい動画はこちら）';
+  $('#download').classList.toggle('alt', !big);
+}
 $('#save').addEventListener('click', async () => {
   if (!resultBlob) return;
+  if (resultBlob.size > SHARE_LIMIT) { download(); return; }
   const file = resultFile();
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     unloadPreview();
@@ -637,16 +648,21 @@ function download() {
 // 前回書き出した動画がストレージに残っていれば、もう一度保存できるようにする
 async function restoreLast() {
   try {
-    const last = JSON.parse(localStorage.getItem('filmtsugi-last') || 'null');
-    if (!last || !navigator.storage || !navigator.storage.getDirectory) return;
+    if (!navigator.storage || !navigator.storage.getDirectory) return;
+    let last = null;
+    try { last = JSON.parse(localStorage.getItem('filmtsugi-last') || 'null'); } catch (e) {}
+    let run = null;
+    try { run = JSON.parse(localStorage.getItem('filmtsugi-run') || 'null'); } catch (e) {}
     const f = await (await (await navigator.storage.getDirectory()).getFileHandle(TMP)).getFile();
-    if (!f.size || f.size !== last.size) return;
+    // 書き出しの途中で止まったファイルは壊れているので出さない
+    if (!f.size || run || (last && last.size !== f.size)) return;
     resultBlob = f;
-    resultName = last.name;
+    resultName = last && last.name ? last.name : 'Dehancer.mp4';
     resultUrl = URL.createObjectURL(f);
     $('#outname').textContent = `${resultName}（${(f.size / 1e6).toFixed(0)} MB）`;
     resultEl.hidden = false;
     $('#restored').hidden = false;
+    updateSaveButtons();
   } catch (e) { /* 残っていなければ何もしない */ }
 }
 
@@ -672,8 +688,7 @@ function showCrashNote() {
 }
 
 render();
-showCrashNote();
-restoreLast();
+restoreLast().then(showCrashNote);
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
