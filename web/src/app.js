@@ -206,16 +206,57 @@ function findGaps(ctx, rowW, h) {
 }
 
 // 隙間を探すときは、横を細く縮めた画像で調べる（毎フレームやるので軽くする）
-function analyze(cv, W, H, scratch) {
+function rowProfile(cv, W, H, scratch) {
   const sw = 64;
   if (scratch.width !== sw || scratch.height !== H) { scratch.width = sw; scratch.height = H; }
   const ctx = scratch.getContext('2d', { willReadFrequently: true });
   const x0 = Math.floor(W * 0.26), x1 = Math.floor(W * 0.83);
   ctx.drawImage(cv, x0, 0, x1 - x0, H, 0, 0, sw, H);
-  const g = findGaps(ctx, sw, H);
+  const d = ctx.getImageData(0, 0, sw, H).data;
+  const m = new Float32Array(H);
+  for (let y = 0; y < H; y++) {
+    let sum = 0;
+    for (let x = 0; x < sw; x++) { const k = (y * sw + x) * 4; sum += d[k] + d[k + 1] + d[k + 2]; }
+    m[y] = sum / sw / 3;
+  }
+  return m;
+}
+
+// 明るい場面用: 黒い帯を探して、上下2本の隙間がはっきり見つかったときだけ使う
+function analyze(cv, W, H, scratch) {
+  const sw = 64;
+  rowProfile(cv, W, H, scratch);
+  const g = findGaps(scratch.getContext('2d', { willReadFrequently: true }), sw, H);
   const top = g.filter((y) => y < H / 2).pop();
   const bottom = g.find((y) => y > H / 2);
   return { top, bottom };
+}
+
+// 暗い場面でも追える方法:
+// 隙間の太さとコマ間隔は一定なので、前のコマの位置の近くで
+// 「上下2本の隙間の境目が一番くっきりする位置」を探す。明るさは対数で見る（暗くても境目が分かる）
+function trackTop(m, H, pitch, base, prev, wide) {
+  const hw = pitch * 0.0445 / 2;
+  const L = new Float32Array(H);
+  const sorted = Float32Array.from(m).sort();
+  const black = sorted[Math.floor(H * 0.01)];
+  for (let y = 0; y < H; y++) L[y] = Math.log1p(Math.max(0, m[y] - black));
+  const d = Math.max(4, Math.round(H * (wide ? 0.04 : 0.015)));
+  let best = -Infinity, bestY = prev;
+  for (let y0 = Math.round(prev - d); y0 <= Math.round(prev + d); y0++) {
+    if (y0 - hw - 4 < 0 || y0 + pitch + hw + 4 >= H) continue;
+    let sc = 0;
+    for (const c of [y0, y0 + pitch]) {
+      const e1 = Math.round(c - hw), e2 = Math.round(c + hw);
+      sc += Math.max(0, L[e1 - 3] - L[e1 + 2]) + Math.max(0, L[e2 + 3] - L[e2 - 2]);
+      let inside = 0;
+      for (let y = e1 + 2; y < e2 - 1; y++) inside += L[y];
+      sc -= 0.3 * inside / Math.max(1, e2 - e1 - 3);
+    }
+    sc -= 0.4 * Math.abs(y0 - prev) / hw + 0.05 * Math.abs(y0 - base) / hw;
+    if (sc > best) { best = sc; bestY = y0; }
+  }
+  return bestY;
 }
 
 // ---------- 繋ぐ ----------
@@ -431,16 +472,23 @@ async function stitch(swap, shift) {
   const W = inputs[0].vt.displayWidth, H = inputs[0].vt.displayHeight;
   const scratch = document.createElement('canvas');
 
-  // コマの間隔（ピッチ）を、各クリップの最初のコマから調べる
-  const pitches = [];
+  // コマの間隔（ピッチ）と、隙間のふだんの位置を、各クリップから何コマか拾って調べる
+  // （暗いコマでは読めないので、隙間が2本はっきり見えたコマだけ使う）
+  const pitches = [], tops = [];
   for (const it of inputs) {
     const sink = new CanvasSink(it.vt, { width: W, height: H, fit: 'cover' });
-    const wc = await sink.getCanvas(it.first);
-    const a = analyze(wc.canvas, W, H, scratch);
-    if (a.top != null && a.bottom != null) pitches.push(a.bottom - a.top);
+    const times = Array.from({ length: 6 }, (_, k) => it.first + it.len * k / 6);
+    for await (const wc of sink.canvasesAtTimestamps(times)) {
+      if (!wc) continue;
+      const a = analyze(wc.canvas, W, H, scratch);
+      if (a.top != null && a.bottom != null && a.bottom - a.top > H * 0.5 && a.bottom - a.top < H) {
+        pitches.push(a.bottom - a.top); tops.push(a.top);
+      }
+    }
   }
-  pitches.sort((x, y) => x - y);
-  const pitch = pitches.length ? Math.round(pitches[pitches.length >> 1]) : null;
+  const med = (arr) => { const v = [...arr].sort((x, y) => x - y); return v[v.length >> 1]; };
+  const pitch = pitches.length ? Math.round(med(pitches)) : null;
+  const baseTop = tops.length ? med(tops) : null;
   const filmOK = !!pitch && pitch > H * 0.5 && pitch < H;
   const doShift = shift && filmOK;
 
@@ -485,6 +533,7 @@ async function stitch(swap, shift) {
   const pool = Array.from({ length: 4 }, () => { const c = document.createElement('canvas'); c.width = W; c.height = H; return c; });
   let pi = 0;
   let lastTop = null, lastSig = null, last = null, dropped = 0;
+  let dedupeCi = -1, converted = false, recent = [];
   const sigCv = document.createElement('canvas');
   async function* stream() {
     for (let ci = 0; ci < inputs.length; ci++) {
@@ -494,7 +543,20 @@ async function stitch(swap, shift) {
         // 写真アプリが30fpsなどに変換すると、同じコマが続く。
         // 同じコマは捨てて、直前のコマを長く見せる（元のコマ送りに戻す）
         const sig = signature(wc.canvas, W, H, sigCv);
-        if (lastSig && last && last.ci === ci && sameFrame(sig, lastSig)) {
+        if (dedupeCi !== ci) { dedupeCi = ci; converted = false; recent = []; }
+        const diff = lastSig && last && last.ci === ci ? frameDiff(sig, lastSig) : null;
+        let dup = false;
+        if (diff != null) {
+          // 差がほぼ0 → 写真アプリの変換で増えたコマ。こういうコマが出た動画は「変換されている」とみなす
+          if (diff < 0.06) { dup = true; converted = true; }
+          // 変換されている動画では、ふだんのコマ間の差よりずっと小さければ同じコマ（圧縮のノイズで0にならない分）
+          else if (converted && recent.length >= 2) {
+            const med = [...recent].sort((x, y) => x - y)[recent.length >> 1];
+            dup = diff < 0.4 * med;
+          }
+          if (!dup) { recent.push(diff); if (recent.length > 9) recent.shift(); }
+        }
+        if (dup) {
           last.d += d;
           dropped++;
           continue;
@@ -502,11 +564,13 @@ async function stitch(swap, shift) {
         lastSig = sig;
         const cv = pool[pi++ % pool.length];
         cv.getContext('2d').drawImage(wc.canvas, 0, 0, W, H);
-        let a = filmOK ? analyze(cv, W, H, scratch) : {};
-        // 隙間が見つからないコマは、直前のコマの位置を使う
-        if (a.top == null || (a.bottom != null && Math.abs(a.bottom - a.top - pitch) > pitch * 0.05)) a = { top: lastTop };
-        else lastTop = a.top;
-        last = { cv, d, ci, top: a.top };
+        let top = null;
+        if (filmOK) {
+          const wide = lastTop == null || (last && last.ci !== ci);
+          top = trackTop(rowProfile(cv, W, H, scratch), H, pitch, baseTop, lastTop == null ? baseTop : lastTop, wide);
+          lastTop = top;
+        }
+        last = { cv, d, ci, top };
         yield last;
       }
     }
@@ -565,21 +629,22 @@ async function stitch(swap, shift) {
 
 
 // ---------- 同じコマが続いているかを見る ----------
-// 真ん中あたりの 128x96 を縮めずにそのまま見る（フィルムの粒子はコマごとに違うので、本当に別のコマなら必ず差が出る）
+// 画面全体を 320x240 に縮めて比べる。真ん中だけだと、暗い場面で別のコマを同じと間違える。
+// （写真アプリの変換で増えた同じコマは差がほぼ0、本当に別のコマは暗くても0.3以上ある）
 function signature(src, W, H, cv) {
-  const w = 128, h = 96;
+  const w = 320, h = 240;
   if (cv.width !== w) { cv.width = w; cv.height = h; }
   const c = cv.getContext('2d', { willReadFrequently: true });
-  c.drawImage(src, Math.round(W / 2 - w / 2), Math.round(H / 2 - h / 2), w, h, 0, 0, w, h);
+  c.drawImage(src, 0, 0, W, H, 0, 0, w, h);
   const d = c.getImageData(0, 0, w, h).data;
-  const g = new Uint8Array(w * h);
-  for (let i = 0; i < g.length; i++) g[i] = d[i * 4 + 1];
+  const g = new Uint8Array(w * h * 3);
+  for (let i = 0, j = 0; i < d.length; i += 4) { g[j++] = d[i]; g[j++] = d[i + 1]; g[j++] = d[i + 2]; }
   return g;
 }
-function sameFrame(a, b) {
+function frameDiff(a, b) {
   let sum = 0;
   for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
-  return sum / a.length < 1.5;
+  return sum / a.length;
 }
 
 // 今のコマの「上の隙間の中心」より上を、上のコマの「下の隙間の中心」より上で置き換える
