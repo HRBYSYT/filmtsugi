@@ -552,7 +552,9 @@ async function stitch(swap, shift) {
   note(null);
   resultUrl = URL.createObjectURL(resultBlob);
   $('#video').src = resultUrl;
-  $('#outname').textContent = resultName;
+  $('#outname').textContent = `${resultName}（${(resultBlob.size / 1e6).toFixed(0)} MB）`;
+  $('#restored').hidden = true;
+  try { localStorage.setItem('filmtsugi-last', JSON.stringify(disk ? { name: resultName, size: resultBlob.size } : null)); } catch (e) {}
   resultEl.hidden = false;
   setStatus(
     (filmOK ? '完成しました。' : inputs.length === 1 ? 'フィルムのコマ枠が見つからなかったので、ずらせませんでした（元の動画のままです）。' : '完成しました（フィルムのコマ枠が見つからなかったので、普通に繋ぎました）。') +
@@ -595,17 +597,58 @@ function drawBelow(ctx, W, H, pitch, curTop, nb, nbTop) {
 }
 
 // ---------- 保存 ----------
+// 大きい動画は、共有シートに渡すときにSafariがメモリに読み込んで落ちることがある。
+// 先にプレビューを止めてメモリを空けてから渡す。だめなら「ファイルに保存」（ダウンロード）を使う
+function resultFile() {
+  return resultBlob instanceof File && resultBlob.name === resultName
+    ? resultBlob : new File([resultBlob], resultName, { type: 'video/mp4' });
+}
+function unloadPreview() {
+  const v = $('#video');
+  v.pause();
+  v.removeAttribute('src');
+  v.load();
+}
+function reloadPreview() {
+  if (resultUrl) $('#video').src = resultUrl;
+}
 $('#save').addEventListener('click', async () => {
   if (!resultBlob) return;
-  const name = resultName;
-  const file = resultBlob instanceof File && resultBlob.name === name ? resultBlob : new File([resultBlob], name, { type: 'video/mp4' });
+  const file = resultFile();
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    unloadPreview();
+    try { await navigator.share({ files: [file] }); }
+    catch (e) { if (e.name !== 'AbortError') setStatus('共有できませんでした。「ファイルに保存」を試してください。', 1); }
+    reloadPreview();
+    return;
   }
-  const a = document.createElement('a');
-  a.href = resultUrl; a.download = name;
-  document.body.appendChild(a); a.click(); a.remove();
+  download();
 });
+$('#download').addEventListener('click', download);
+function download() {
+  if (!resultBlob) return;
+  unloadPreview();
+  const a = document.createElement('a');
+  a.href = resultUrl; a.download = resultName;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(reloadPreview, 3000);
+}
+
+// 前回書き出した動画がストレージに残っていれば、もう一度保存できるようにする
+async function restoreLast() {
+  try {
+    const last = JSON.parse(localStorage.getItem('filmtsugi-last') || 'null');
+    if (!last || !navigator.storage || !navigator.storage.getDirectory) return;
+    const f = await (await (await navigator.storage.getDirectory()).getFileHandle(TMP)).getFile();
+    if (!f.size || f.size !== last.size) return;
+    resultBlob = f;
+    resultName = last.name;
+    resultUrl = URL.createObjectURL(f);
+    $('#outname').textContent = `${resultName}（${(f.size / 1e6).toFixed(0)} MB）`;
+    resultEl.hidden = false;
+    $('#restored').hidden = false;
+  } catch (e) { /* 残っていなければ何もしない */ }
+}
 
 // ---------- 落ちたときの記録（次に開いたときに表示する） ----------
 let lastNote = 0;
@@ -630,6 +673,7 @@ function showCrashNote() {
 
 render();
 showCrashNote();
+restoreLast();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
