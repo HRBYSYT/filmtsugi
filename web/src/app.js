@@ -1,6 +1,6 @@
 import {
   Input, ALL_FORMATS, BlobSource, CanvasSink, AudioBufferSink,
-  Output, Mp4OutputFormat, BufferTarget, CanvasSource, AudioBufferSource,
+  Output, Mp4OutputFormat, BufferTarget, StreamTarget, CanvasSource, AudioBufferSource,
   QUALITY_VERY_HIGH, getFirstEncodableVideoCodec, getFirstEncodableAudioCodec,
 } from 'mediabunny';
 
@@ -225,13 +225,174 @@ async function run() {
   resultEl.hidden = true;
   if (resultUrl) URL.revokeObjectURL(resultUrl);
   resultBlob = null;
+  $('#video').removeAttribute('src');
+  wentBackground = false;
+  $('#keepopen').hidden = false;
+  await keepAwake(true);
   try {
     await stitch($('#swap').checked, $('#shift').checked);
   } catch (e) {
     console.error(e);
-    setStatus('エラー: ' + (e.message || e), 0);
+    setStatus(wentBackground
+      ? '途中でアプリを離れたため止まりました。書き出しが終わるまで、この画面を開いたままにしてください。'
+      : 'エラー: ' + (e.message || e), 0);
   }
+  $('#keepopen').hidden = true;
+  await keepAwake(false);
   render();
+}
+
+// ---------- 書き出し中は画面を消さない ----------
+let wakeLock = null, working = false, wentBackground = false;
+async function keepAwake(on) {
+  working = on;
+  try {
+    if (on && 'wakeLock' in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch (e) { /* 使えない端末では何もしない */ }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!working) return;
+  if (document.hidden) wentBackground = true;
+  else keepAwake(true);
+});
+
+// ---------- 書き出し先: 端末のストレージ（OPFS）に少しずつ書く ----------
+// メモリに全部ためると、長い動画でSafariが落ちるため
+const WRITER_SRC = `
+let h;
+onmessage = async (e) => {
+  const m = e.data;
+  try {
+    if (m.t === 'open') {
+      const root = await navigator.storage.getDirectory();
+      for await (const name of root.keys()) if (name.endsWith('.mp4')) { try { await root.removeEntry(name); } catch (_) {} }
+      const fh = await root.getFileHandle(m.name, { create: true });
+      h = await fh.createSyncAccessHandle();
+      h.truncate(0);
+    } else if (m.t === 'write') {
+      h.write(m.data, { at: m.pos });
+    } else if (m.t === 'close') {
+      h.flush(); h.close(); h = null;
+    }
+    postMessage({ id: m.id });
+  } catch (err) {
+    postMessage({ id: m.id, err: String(err && err.message || err) });
+  }
+};`;
+
+async function openDiskWriter(name) {
+  if (!navigator.storage || !navigator.storage.getDirectory || typeof Worker === 'undefined') return null;
+  try {
+    const url = URL.createObjectURL(new Blob([WRITER_SRC], { type: 'text/javascript' }));
+    const w = new Worker(url);
+    URL.revokeObjectURL(url);
+    let seq = 0;
+    const waits = new Map();
+    w.onmessage = (e) => {
+      const p = waits.get(e.data.id);
+      waits.delete(e.data.id);
+      if (p) e.data.err ? p.reject(new Error(e.data.err)) : p.resolve();
+    };
+    const call = (msg, transfer) => new Promise((resolve, reject) => {
+      const id = ++seq;
+      waits.set(id, { resolve, reject });
+      w.postMessage({ ...msg, id }, transfer || []);
+    });
+    await call({ t: 'open', name });
+    const writable = new WritableStream({
+      write(chunk) {
+        const copy = chunk.data.slice();
+        return call({ t: 'write', data: copy, pos: chunk.position }, [copy.buffer]);
+      },
+    });
+    return {
+      target: new StreamTarget(writable, { chunked: true, chunkSize: 4 * 1024 * 1024 }),
+      async finish() {
+        await call({ t: 'close' });
+        w.terminate();
+        const root = await navigator.storage.getDirectory();
+        return (await root.getFileHandle(name)).getFile();
+      },
+    };
+  } catch (e) {
+    console.warn('OPFS not available', e);
+    return null;
+  }
+}
+
+// ---------- 音声: 映像の進みに合わせて少しずつ取り出す ----------
+const R = 48000;
+class AudioFeeder {
+  constructor(inputs, clipLens) {
+    this.inputs = inputs;
+    this.lens = clipLens.map((d) => Math.max(1, Math.round(d * R))); // クリップごとのサンプル数
+    this.ci = -1;
+    this.pos = 0;
+    this.next();
+  }
+  next() {
+    this.ci++;
+    this.pos = 0;
+    this.q = []; this.qi = 0; this.qoff = 0; // 取り出し待ちの音
+    this.iter = null;
+    this.srcPos = 0; // このクリップで取り出した元の音の位置（出力サンプル単位）
+    const it = this.inputs[this.ci];
+    if (it && it.at && it.atOK) this.iter = new AudioBufferSink(it.at).buffers();
+  }
+  // 次のデコード済みの音を、出力の速さ（48kHz・2ch）に揃えて q に積む
+  async refill() {
+    if (!this.iter) return false;
+    const r = await this.iter.next();
+    if (r.done) { this.iter = null; return false; }
+    const ab = r.value, src = ab.buffer, it = this.inputs[this.ci];
+    const ratio = src.sampleRate / R;
+    const n = Math.floor(src.length / ratio);
+    const start = Math.round((ab.timestamp - it.first) * R);
+    const L = new Float32Array(n), Rr = new Float32Array(n);
+    const s0 = src.getChannelData(0), s1 = src.getChannelData(Math.min(1, src.numberOfChannels - 1));
+    for (let k = 0; k < n; k++) { const j = Math.floor(k * ratio); L[k] = s0[j]; Rr[k] = s1[j]; }
+    // 先頭のすき間は無音で埋める、重なりは捨てる
+    if (start > this.srcPos) { const g = start - this.srcPos; this.q.push([new Float32Array(g), new Float32Array(g)]); this.srcPos += g; }
+    const skip = Math.max(0, this.srcPos - start);
+    if (skip < n) { this.q.push([L.subarray(skip), Rr.subarray(skip)]); this.srcPos += n - skip; }
+    return true;
+  }
+  // n サンプル分を返す（クリップをまたいでも続ける）
+  async pull(n) {
+    const out = [new Float32Array(n), new Float32Array(n)];
+    let o = 0;
+    while (o < n && this.ci < this.inputs.length) {
+      const len = this.lens[this.ci];
+      if (this.pos >= len) { this.next(); continue; }
+      if (this.qi >= this.q.length) {
+        if (!(await this.refill())) {
+          // 音が足りない分は無音
+          const m = Math.min(n - o, len - this.pos);
+          o += m; this.pos += m;
+          continue;
+        }
+        continue;
+      }
+      const [a, b] = this.q[this.qi];
+      const m = Math.min(n - o, len - this.pos, a.length - this.qoff);
+      for (let k = 0; k < m; k++) {
+        // 繋ぎ目のプチッという音を防ぐ短いフェード
+        const p = this.pos + k;
+        const g = Math.min(1, p / 480, (len - 1 - p) / 480);
+        out[0][o + k] = a[this.qoff + k] * g;
+        out[1][o + k] = b[this.qoff + k] * g;
+      }
+      o += m; this.pos += m; this.qoff += m;
+      if (this.qoff >= a.length) { this.qi++; this.qoff = 0; if (this.qi > 64) { this.q = this.q.slice(this.qi); this.qi = 0; } }
+    }
+    return out;
+  }
 }
 
 async function stitch(swap, shift) {
@@ -241,7 +402,9 @@ async function stitch(swap, shift) {
     const input = new Input({ source: new BlobSource(c.file), formats: ALL_FORMATS });
     const vt = await input.getPrimaryVideoTrack();
     const at = await input.getPrimaryAudioTrack();
-    inputs.push({ c, input, vt, at, first: await vt.getFirstTimestamp(), dur: await vt.computeDuration() });
+    const first = await vt.getFirstTimestamp();
+    const end = await vt.computeDuration();
+    inputs.push({ c, input, vt, at, atOK: at ? await at.canDecode() : false, first, len: end - first });
   }
   const W = inputs[0].vt.displayWidth, H = inputs[0].vt.displayHeight;
   const scratch = document.createElement('canvas');
@@ -259,17 +422,22 @@ async function stitch(swap, shift) {
   const filmOK = !!pitch && pitch > H * 0.5 && pitch < H;
   const doShift = shift && filmOK;
 
-  // 出力の準備
+  // 出力の準備（できれば端末のストレージに直接書く）
+  resultName = outputName();
   const vcodec = await getFirstEncodableVideoCodec(['avc', 'hevc'], { width: W, height: H });
   if (!vcodec) throw new Error('この端末では動画を書き出せません');
-  const out = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target: new BufferTarget() });
+  const disk = await openDiskWriter(resultName);
+  const out = new Output({
+    format: new Mp4OutputFormat({ fastStart: disk ? false : 'in-memory' }),
+    target: disk ? disk.target : new BufferTarget(),
+  });
   const canvas = document.createElement('canvas');
   canvas.width = W; canvas.height = H;
   const ctx = canvas.getContext('2d');
   const vsrc = new CanvasSource(canvas, { codec: vcodec, bitrate: QUALITY_VERY_HIGH });
   out.addVideoTrack(vsrc);
   const hasAudio = inputs.some((it) => it.at);
-  const acodec = hasAudio ? await getFirstEncodableAudioCodec(['aac', 'opus'], { numberOfChannels: 2, sampleRate: 48000 }) : null;
+  const acodec = hasAudio ? await getFirstEncodableAudioCodec(['aac', 'opus'], { numberOfChannels: 2, sampleRate: R }) : null;
   let asrc = null;
   if (acodec) {
     asrc = new AudioBufferSource({ codec: acodec, bitrate: 192000 });
@@ -277,16 +445,26 @@ async function stitch(swap, shift) {
   }
   await out.start();
 
+  // 音声は映像と並べて少しずつ足す（まとめて足すとメモリを食う）
+  const feeder = asrc ? new AudioFeeder(inputs, inputs.map((it) => it.len)) : null;
+  let audioT = 0;
+  const pushAudio = async (until) => {
+    const n = Math.round(until * R) - Math.round(audioT * R);
+    if (n <= 0) return;
+    const [l, r] = await feeder.pull(n);
+    const ab = new AudioBuffer({ numberOfChannels: 2, length: n, sampleRate: R });
+    ab.copyToChannel(l, 0); ab.copyToChannel(r, 1);
+    await asrc.add(ab);
+    audioT = until;
+  };
+
   // 全クリップのコマを1本のフィルムとして順に流す。使い回すキャンバスは4枚
   const pool = Array.from({ length: 4 }, () => { const c = document.createElement('canvas'); c.width = W; c.height = H; return c; });
   let pi = 0;
   let lastTop = null;
-  const clipDur = inputs.map(() => 0); // クリップごとの映像の長さ（音声合わせ用）
-  const firstDur = [], lastDur = [];
   async function* stream() {
     for (let ci = 0; ci < inputs.length; ci++) {
       const sink = new CanvasSink(inputs[ci].vt, { width: W, height: H, fit: 'cover', poolSize: 2 });
-      let k = 0;
       for await (const wc of sink.canvases()) {
         const cv = pool[pi++ % pool.length];
         cv.getContext('2d').drawImage(wc.canvas, 0, 0, W, H);
@@ -295,17 +473,13 @@ async function stitch(swap, shift) {
         // 隙間が見つからないコマは、直前のコマの位置を使う
         if (a.top == null || (a.bottom != null && Math.abs(a.bottom - a.top - pitch) > pitch * 0.05)) a = { top: lastTop };
         else lastTop = a.top;
-        clipDur[ci] += d;
-        if (k === 0) firstDur[ci] = d;
-        lastDur[ci] = d;
-        k++;
         yield { cv, d, ci, top: a.top };
       }
     }
   }
 
-  const totalDur = inputs.reduce((s, it) => s + (it.dur - it.first), 0);
-  let t = 0, seen = 0;
+  const totalDur = inputs.reduce((s, it) => s + it.len, 0);
+  let t = 0, seen = 0, skippedHead = false;
   const emit = async (prev, cur, next) => {
     ctx.drawImage(cur.cv, 0, 0, W, H);
     if (filmOK && cur.top != null) {
@@ -316,85 +490,36 @@ async function stitch(swap, shift) {
     }
     await vsrc.add(t, cur.d);
     t += cur.d;
+    if (feeder && t - audioT >= 0.5) await pushAudio(t);
     setStatus(`映像 ${cur.ci + 1}/${inputs.length} を処理中…`, Math.min(0.98, seen / totalDur));
   };
   let prev = null, cur = null;
   for await (const f of stream()) {
     seen += f.d;
     if (cur) {
-      // 1コマずらしのときは、上のコマが無い先頭は捨てる
       if (prev || !doShift) await emit(prev, cur, f);
+      else if (feeder && !skippedHead) {
+        // 1コマずらしのときは、上のコマが無い先頭は捨てる。音もその分捨てる
+        await feeder.pull(Math.round(cur.d * R));
+        skippedHead = true;
+      }
     }
     prev = cur; cur = f;
   }
   if (cur && !doShift) await emit(prev, cur, null);  // 1コマずらしのときは最後のコマも捨てる
-
-  // 音声: 各クリップを映像と同じ長さに揃えて並べる（捨てたコマの分は削る）
-  if (asrc) {
-    const R = 48000;
-    const bufs = [];
-    for (let ci = 0; ci < inputs.length; ci++) {
-      const it = inputs[ci];
-      const len = Math.max(1, Math.round(clipDur[ci] * R));
-      const buf = new AudioBuffer({ numberOfChannels: 2, length: len, sampleRate: R });
-      if (it.at && (await it.at.canDecode())) {
-        const asink = new AudioBufferSink(it.at);
-        for await (const ab of asink.buffers()) {
-          const off = Math.round((ab.timestamp - it.first) * R);
-          const src = ab.buffer;
-          const ratio = src.sampleRate / R;
-          for (let ch = 0; ch < 2; ch++) {
-            const sd = src.getChannelData(Math.min(ch, src.numberOfChannels - 1));
-            const dd = buf.getChannelData(ch);
-            const n = Math.floor(sd.length / ratio);
-            for (let k = 0; k < n; k++) {
-              const di = off + k;
-              if (di >= 0 && di < len) dd[di] = sd[Math.floor(k * ratio)];
-            }
-          }
-        }
-      }
-      bufs.push(buf);
-    }
-    const head = doShift ? Math.round(firstDur[0] * R) : 0;
-    const tail = doShift ? Math.round(lastDur[inputs.length - 1] * R) : 0;
-    for (let ci = 0; ci < bufs.length; ci++) {
-      let b = bufs[ci];
-      const s0 = ci === 0 ? head : 0;
-      const s1 = b.length - (ci === bufs.length - 1 ? tail : 0);
-      const n = Math.max(1, s1 - s0);
-      const nb = new AudioBuffer({ numberOfChannels: 2, length: n, sampleRate: R });
-      for (let ch = 0; ch < 2; ch++) {
-        const d = b.getChannelData(ch).subarray(s0, s0 + n);
-        nb.copyToChannel(d, ch);
-        // 繋ぎ目のプチッという音を防ぐ短いフェード
-        const dd = nb.getChannelData(ch);
-        const fl = Math.min(480, n >> 2);
-        for (let k = 0; k < fl; k++) { const g = k / fl; dd[k] *= g; dd[n - 1 - k] *= g; }
-      }
-      await asrc.add(nb);
-    }
-  }
+  if (feeder) await pushAudio(t);
 
   setStatus('書き出し中…', 0.99);
   await out.finalize();
-  resultBlob = new Blob([out.target.buffer], { type: 'video/mp4' });
+  resultBlob = disk ? await disk.finish() : new Blob([out.target.buffer], { type: 'video/mp4' });
   resultUrl = URL.createObjectURL(resultBlob);
   $('#video').src = resultUrl;
-  resultName = outputName();
   $('#outname').textContent = resultName;
   resultEl.hidden = false;
   setStatus(
     (filmOK ? '完成しました。' : inputs.length === 1 ? 'フィルムのコマ枠が見つからなかったので、ずらせませんでした（元の動画のままです）。' : '完成しました（フィルムのコマ枠が見つからなかったので、普通に繋ぎました）。') +
     (hasAudio && !acodec ? ' この端末では音声を書き出せないため、音なしです。' : ''), 1);
   resultEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-}
-
-function copyCanvas(src, W, H) {
-  const c = document.createElement('canvas');
-  c.width = W; c.height = H;
-  c.getContext('2d').drawImage(src, 0, 0, W, H);
-  return c;
 }
 
 // 今のコマの「上の隙間の中心」より上を、上のコマの「下の隙間の中心」より上で置き換える
@@ -416,7 +541,7 @@ function drawBelow(ctx, W, H, pitch, curTop, nb, nbTop) {
 $('#save').addEventListener('click', async () => {
   if (!resultBlob) return;
   const name = resultName;
-  const file = new File([resultBlob], name, { type: 'video/mp4' });
+  const file = resultBlob instanceof File && resultBlob.name === name ? resultBlob : new File([resultBlob], name, { type: 'video/mp4' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; }
   }
