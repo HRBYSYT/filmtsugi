@@ -235,15 +235,14 @@ function analyze(cv, W, H, scratch) {
 // 暗い場面でも追える方法:
 // 隙間の太さとコマ間隔は一定なので、前のコマの位置の近くで
 // 「上下2本の隙間の境目が一番くっきりする位置」を探す。明るさは対数で見る（暗くても境目が分かる）
-function trackTop(m, H, pitch, base, prev, wide) {
+function gapScores(m, H, pitch, lo, hi) {
   const hw = pitch * 0.0445 / 2;
   const L = new Float32Array(H);
   const sorted = Float32Array.from(m).sort();
   const black = sorted[Math.floor(H * 0.01)];
   for (let y = 0; y < H; y++) L[y] = Math.log1p(Math.max(0, m[y] - black));
-  const d = Math.max(4, Math.round(H * (wide ? 0.04 : 0.015)));
-  let best = -Infinity, bestY = prev;
-  for (let y0 = Math.round(prev - d); y0 <= Math.round(prev + d); y0++) {
+  const out = [];
+  for (let y0 = Math.round(lo); y0 <= Math.round(hi); y0++) {
     if (y0 - hw - 4 < 0 || y0 + pitch + hw + 4 >= H) continue;
     let sc = 0;
     for (const c of [y0, y0 + pitch]) {
@@ -253,7 +252,24 @@ function trackTop(m, H, pitch, base, prev, wide) {
       for (let y = e1 + 2; y < e2 - 1; y++) inside += L[y];
       sc -= 0.3 * inside / Math.max(1, e2 - e1 - 3);
     }
-    sc -= 0.4 * Math.abs(y0 - prev) / hw + 0.05 * Math.abs(y0 - base) / hw;
+    out.push([y0, sc]);
+  }
+  return { out, hw };
+}
+// 画面全体から一番それらしい位置（動画ごとの基準位置を決めるとき）
+function bestGap(m, H, pitch) {
+  const { out } = gapScores(m, H, pitch, 0, H);
+  let best = [null, -Infinity];
+  for (const r of out) if (r[1] > best[1]) best = r;
+  return best;
+}
+// 前のコマの位置の近くで探す。暗くて決め手がないときは、前の位置と基準位置に寄せる
+function trackTop(m, H, pitch, base, prev) {
+  const d = Math.max(4, Math.round(H * 0.015));
+  const { out, hw } = gapScores(m, H, pitch, prev - d, prev + d);
+  let best = -Infinity, bestY = prev;
+  for (const [y0, sc0] of out) {
+    const sc = sc0 - 1.5 * Math.abs(y0 - prev) / hw - 0.3 * Math.abs(y0 - base) / hw;
     if (sc > best) { best = sc; bestY = y0; }
   }
   return bestY;
@@ -472,24 +488,48 @@ async function stitch(swap, shift) {
   const W = inputs[0].vt.displayWidth, H = inputs[0].vt.displayHeight;
   const scratch = document.createElement('canvas');
 
-  // コマの間隔（ピッチ）と、隙間のふだんの位置を、各クリップから何コマか拾って調べる
-  // （暗いコマでは読めないので、隙間が2本はっきり見えたコマだけ使う）
-  const pitches = [], tops = [];
-  for (const it of inputs) {
+  // コマの間隔は Dehancer の形式で画面の高さの 1104/1440。隙間がはっきり見えるコマがあれば、それで確かめる
+  const med = (arr) => { const v = [...arr].sort((x, y) => x - y); return v[v.length >> 1]; };
+  const pitches = [];
+  const samples = []; // [クリップ番号, 行の明るさ]
+  for (let ci = 0; ci < inputs.length; ci++) {
+    const it = inputs[ci];
     const sink = new CanvasSink(it.vt, { width: W, height: H, fit: 'cover' });
-    const times = Array.from({ length: 6 }, (_, k) => it.first + it.len * k / 6);
+    const times = Array.from({ length: 12 }, (_, k) => it.first + it.len * k / 12);
     for await (const wc of sink.canvasesAtTimestamps(times)) {
       if (!wc) continue;
       const a = analyze(wc.canvas, W, H, scratch);
-      if (a.top != null && a.bottom != null && a.bottom - a.top > H * 0.5 && a.bottom - a.top < H) {
-        pitches.push(a.bottom - a.top); tops.push(a.top);
-      }
+      if (a.top != null && a.bottom != null && a.bottom - a.top > H * 0.5 && a.bottom - a.top < H) pitches.push(a.bottom - a.top);
+      samples.push([ci, rowProfile(wc.canvas, W, H, scratch)]);
     }
+    setStatus(`下調べ中… ${ci + 1}/${inputs.length}`, 0);
   }
-  const med = (arr) => { const v = [...arr].sort((x, y) => x - y); return v[v.length >> 1]; };
-  const pitch = pitches.length ? Math.round(med(pitches)) : null;
-  const baseTop = tops.length ? med(tops) : null;
-  const filmOK = !!pitch && pitch > H * 0.5 && pitch < H;
+  const std = H * 1104 / 1440;
+  const measured = pitches.length >= 3 ? med(pitches) : null;
+  const pitch = measured && Math.abs(measured - std) < std * 0.03 ? Math.round(measured) : Math.round(std);
+  // 動画ごとの隙間の基準位置（動画によって少し違う）。
+  // 暗いコマ1枚では決め手が弱いので、拾ったコマの点数を足し合わせてから一番それらしい位置を選ぶ
+  const sums = inputs.map(() => new Float32Array(H)), counts = inputs.map(() => 0);
+  const ys = [], scores = [];
+  for (const [ci, m] of samples) {
+    const { out } = gapScores(m, H, pitch, 0, H);
+    let best = [null, -Infinity];
+    for (const [y, sc] of out) { sums[ci][y] += sc; if (sc > best[1]) best = [y, sc]; }
+    counts[ci]++;
+    if (best[0] != null) ys.push(best[0]);
+  }
+  const bases = sums.map((arr, ci) => {
+    let by = null, bs = -Infinity;
+    for (let y = 0; y < H; y++) if (counts[ci] && arr[y] !== 0 && arr[y] > bs) { bs = arr[y]; by = y; }
+    if (by != null) scores.push(bs / counts[ci]);
+    return by;
+  });
+  // フィルムの動画かどうか: 境目がくっきりしていて、1コマずつの答えも大体そろっていること
+  ys.sort((x, y) => x - y);
+  const spread = ys.length >= 4 ? ys[Math.floor(ys.length * 0.75)] - ys[Math.floor(ys.length * 0.25)] : H;
+  const filmOK = scores.length > 0 && med(scores) > 1.0 && spread < H * 0.03 && bases.some((v) => v != null);
+  const anyBase = bases.find((v) => v != null);
+  for (let ci = 0; ci < bases.length; ci++) if (bases[ci] == null) bases[ci] = anyBase;
   const doShift = shift && filmOK;
 
   // 出力の準備（できれば端末のストレージに直接書く）
@@ -504,7 +544,8 @@ async function stitch(swap, shift) {
   });
   const canvas = document.createElement('canvas');
   canvas.width = W; canvas.height = H;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const smallCv = document.createElement('canvas');
   const vsrc = new CanvasSource(canvas, { codec: vcodec, bitrate: QUALITY_VERY_HIGH });
   out.addVideoTrack(vsrc);
   const hasAudio = inputs.some((it) => it.at);
@@ -567,10 +608,10 @@ async function stitch(swap, shift) {
         let top = null;
         if (filmOK) {
           const wide = lastTop == null || (last && last.ci !== ci);
-          top = trackTop(rowProfile(cv, W, H, scratch), H, pitch, baseTop, lastTop == null ? baseTop : lastTop, wide);
+          top = trackTop(rowProfile(cv, W, H, scratch), H, pitch, bases[ci], wide ? bases[ci] : lastTop);
           lastTop = top;
         }
-        last = { cv, d, ci, top };
+        last = { cv, d, ci, top, black: filmOK && top != null ? gapColor(cv, W, top, smallCv) : null };
         yield last;
       }
     }
@@ -583,8 +624,8 @@ async function stitch(swap, shift) {
     if (filmOK && cur.top != null) {
       const up = swap ? next : prev, down = swap ? prev : next;
       // 上に見えるコマ: 1コマずらし中は常に、そうでなければ別のクリップのときだけ差し替える
-      if (up && up.top != null && (doShift || up.ci !== cur.ci)) drawAbove(ctx, W, pitch, cur.top, up.cv, up.top);
-      if (down && down.top != null && (doShift || down.ci !== cur.ci)) drawBelow(ctx, W, H, pitch, cur.top, down.cv, down.top);
+      if (up && up.top != null && (doShift || up.ci !== cur.ci)) drawAbove(ctx, W, pitch, cur.top, up.cv, up.top, blackShift(cur, up));
+      if (down && down.top != null && (doShift || down.ci !== cur.ci)) drawBelow(ctx, W, H, pitch, cur.top, down.cv, down.top, blackShift(cur, down));
     }
     await vsrc.add(t, cur.d);
     t += cur.d;
@@ -648,19 +689,41 @@ function frameDiff(a, b) {
 }
 
 // 今のコマの「上の隙間の中心」より上を、上のコマの「下の隙間の中心」より上で置き換える
-function drawAbove(ctx, W, pitch, curTop, nb, nbTop) {
+function drawAbove(ctx, W, pitch, curTop, nb, nbTop, shift) {
   const h = Math.round(curTop);
   if (h <= 0) return;
   const sy = Math.round(nbTop + pitch) - h;
   ctx.drawImage(nb, 0, Math.max(0, sy), W, h, 0, 0, W, h);
+  matchBlack(ctx, 0, W, h, shift);
 }
 // 今のコマの「下の隙間の中心」より下を、下のコマの「上の隙間の中心」より下で置き換える
-function drawBelow(ctx, W, H, pitch, curTop, nb, nbTop) {
+function drawBelow(ctx, W, H, pitch, curTop, nb, nbTop, shift) {
   const y = Math.round(curTop + pitch);
   const h = H - y;
   if (h <= 0) return;
   ctx.drawImage(nb, 0, Math.round(nbTop), W, h, 0, y, W, h);
+  matchBlack(ctx, y, W, h, shift);
 }
+// Dehancer はコマごとに黒の色味を少しちらつかせるので、持ってきたコマの黒を今のコマの黒に合わせる
+function matchBlack(ctx, y, W, h, shift) {
+  if (!shift || (!shift[0] && !shift[1] && !shift[2])) return;
+  const img = ctx.getImageData(0, y, W, h);
+  const d = img.data;
+  const [r, g, b] = shift;
+  for (let i = 0; i < d.length; i += 4) { d[i] += r; d[i + 1] += g; d[i + 2] += b; } // Uint8Clamped なので 0〜255 に収まる
+  ctx.putImageData(img, 0, y);
+}
+// 隙間の真ん中あたりの色（＝そのコマの黒の色味）
+function gapColor(cv, W, top, small) {
+  if (small.width !== 64) { small.width = 64; small.height = 4; }
+  const c = small.getContext('2d', { willReadFrequently: true });
+  c.drawImage(cv, Math.round(W * 0.3), Math.round(top) - 2, Math.round(W * 0.5), 4, 0, 0, 64, 4);
+  const d = c.getImageData(0, 0, 64, 4).data;
+  const m = [0, 0, 0];
+  for (let i = 0; i < d.length; i += 4) { m[0] += d[i]; m[1] += d[i + 1]; m[2] += d[i + 2]; }
+  return m.map((v) => v / (d.length / 4));
+}
+const blackShift = (cur, nb) => cur.black && nb.black ? [0, 1, 2].map((k) => Math.round(cur.black[k] - nb.black[k])) : null;
 
 // ---------- 保存 ----------
 // 大きい動画は、共有シートに渡すときにSafariがメモリに読み込んで落ちることがある。
