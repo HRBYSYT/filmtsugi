@@ -57,6 +57,7 @@ button,.add{font:inherit;color:inherit;border:0;cursor:pointer}
 #status{font-size:14px;color:var(--dim);margin:8px 0 0;min-height:1.5em}
 video{width:100%;border-radius:12px;background:#000;display:block}
 .save.alt{background:transparent;color:var(--ink);border:1px solid var(--line)}
+#clearcache:disabled{opacity:.4}
 .save{width:100%;min-height:52px;border-radius:12px;background:var(--ink);color:var(--bg);font-weight:700;margin-top:10px}
 details{font-size:14px;color:var(--dim);border-top:1px solid var(--line);padding-top:14px}
 summary{cursor:pointer;color:var(--ink);min-height:32px}
@@ -115,6 +116,11 @@ details ul{padding-left:1.2em;margin:8px 0}
     <li>ファイル名は「Dehancer_撮影日」です。撮影日は、繋いだ動画の中でいちばん多い日付になります。名前を残したいときは、保存で「"ファイル"に保存」を選んでください（「ビデオを保存」で写真アプリに入れると名前は付きません）。</li>
   </ul>
 </details>
+
+<section id="cache" style="margin-top:14px">
+  <p id="cachesize" class="hint" style="margin:0"></p>
+  <button id="clearcache" class="save alt">キャッシュをクリア</button>
+</section>
 </main>
 <script>/*APP*/</script>
 </body>

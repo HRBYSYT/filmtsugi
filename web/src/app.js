@@ -278,7 +278,9 @@ function trackTop(m, H, pitch, base, prev) {
 // ---------- 繋ぐ ----------
 goBtn.addEventListener('click', run);
 
+let running = false;
 async function run() {
+  running = true;
   goBtn.disabled = true;
   resultEl.hidden = true;
   if (resultUrl) URL.revokeObjectURL(resultUrl);
@@ -297,7 +299,9 @@ async function run() {
   }
   $('#keepopen').hidden = true;
   await keepAwake(false);
+  running = false;
   render();
+  showCacheSize();
 }
 
 // ---------- 書き出し中は画面を消さない ----------
@@ -815,8 +819,42 @@ function showCrashNote() {
   } catch (e) { /* 何もしない */ }
 }
 
+// ---------- キャッシュ（iPhoneに残っている前回の書き出し）を消す ----------
+async function cacheBytes() {
+  let n = 0;
+  try {
+    const root = await navigator.storage.getDirectory();
+    for (const name of [TMP]) {
+      try { n += (await (await root.getFileHandle(name)).getFile()).size; } catch (_) {}
+    }
+  } catch (_) {}
+  return n;
+}
+async function showCacheSize() {
+  const n = await cacheBytes();
+  $('#cachesize').textContent = n ? `前回の書き出しが ${(n / 1e6).toFixed(0)} MB 残っています。` : 'iPhoneに残っている動画はありません。';
+  $('#clearcache').disabled = !n;
+}
+$('#clearcache').addEventListener('click', async () => {
+  if (running) { setStatus('書き出し中は消せません。終わってから押してください。', 0); return; }
+  if (!confirm('iPhoneに残っている前回の書き出しを消しますか？\n（写真やファイルに保存した動画は消えません）')) return;
+  unloadPreview();
+  if (resultUrl) URL.revokeObjectURL(resultUrl);
+  resultUrl = null; resultBlob = null;
+  resultEl.hidden = true;
+  try {
+    const root = await navigator.storage.getDirectory();
+    try { await root.removeEntry(TMP); } catch (_) {}
+    // 古い版が残した一時ファイルもあれば消す（iPhoneで一覧が取れなければ飛ばす）
+    try { for await (const name of root.keys()) { try { await root.removeEntry(name, { recursive: true }); } catch (_) {} } } catch (_) {}
+  } catch (_) {}
+  try { localStorage.removeItem('filmtsugi-last'); localStorage.removeItem('filmtsugi-run'); } catch (_) {}
+  await showCacheSize();
+  setStatus('キャッシュを消しました。', 0);
+});
+
 render();
-restoreLast().then(showCrashNote);
+restoreLast().then(showCrashNote).then(showCacheSize);
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
