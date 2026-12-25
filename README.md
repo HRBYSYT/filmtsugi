@@ -12,4 +12,5 @@
 
 - `web/src/` … アプリのソース（`app.js`, `index.html`）
 - `web/build.sh` … `docs/` に公開用の一式を作る（GitHub Pages はここを配信）（`npm install` のあと実行）
+- `web/sw.src.js` … オフライン用。公開するたびに先頭の `VERSION` を1つ上げる（上げないとiPhone側で更新が遅れる。番号は画面のいちばん下に出る）
 - `filmsplice.py` … 最初に作った試作（Python + ffmpeg。`--mode roll` でコマ送り風の切り替えも作れる）

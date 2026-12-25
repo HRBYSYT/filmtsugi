@@ -76,7 +76,7 @@ details ul{padding-left:1.2em;margin:8px 0}
 
 <section>
   <h2>繋ぐ動画（上から順に）</h2>
-  <p class="hint">≡ かサムネイルを押したまま上下に動かすと、順番を入れ替えられます。</p>
+  <p class="hint">≡ かサムネイルを押したまま上下に動かすと、順番を入れ替えられます。画面の端まで動かすと、一覧がスクロールします。</p>
   <ol id="list"></ol>
   <p id="empty">まだ動画がありません。1本なら1コマずらしだけ、2本以上なら繋げます。</p>
   <label class="add">＋ 動画を追加
@@ -113,13 +113,14 @@ details ul{padding-left:1.2em;margin:8px 0}
     <li>写真アプリから選ぶとiPhoneが動画を圧縮することがあります。画質を保ちたいときは、先に「ファイル」に保存してから「ブラウズ」で選んでください。</li>
     <li>ホーム画面に追加すると、次からは電波がなくても使えます。</li>
     <li>動画の大きさは1本目に合わせます。</li>
-    <li>ファイル名は「Dehancer_撮影日」です。撮影日は、繋いだ動画の中でいちばん多い日付になります。名前を残したいときは、保存で「"ファイル"に保存」を選んでください（「ビデオを保存」で写真アプリに入れると名前は付きません）。</li>
+    <li>ファイル名は「Dehancer_撮影日」です。撮影日は、繋いだ動画の中でいちばん多い日付になります。「ビデオを保存」で写真アプリに入れても、名前はそのまま残ります。</li>
   </ul>
 </details>
 
 <section id="cache" style="margin-top:14px">
   <p id="cachesize" class="hint" style="margin:0"></p>
   <button id="clearcache" class="save alt">キャッシュをクリア</button>
+  <p class="hint" style="margin:16px 0 0;text-align:center" data-version="__VERSION__">バージョン __VERSION__</p>
 </section>
 </main>
 <script>/*APP*/</script>

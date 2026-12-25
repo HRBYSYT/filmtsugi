@@ -5,9 +5,12 @@ cd "$(dirname "$0")"
 mkdir -p ../docs
 npx esbuild src/app.js --bundle --minify --format=iife --target=safari16 --outfile=../docs/app.js
 python3 - <<'PY'
+import re
 html=open('src/index.html').read()
 js=open('../docs/app.js').read().replace('</script','<\\/script')
-open('../docs/index.html','w').write(html.replace('/*APP*/',js))
+version=re.search(r"const VERSION = (\d+);",open('sw.src.js').read()).group(1)
+assert html.count('__VERSION__')==2
+open('../docs/index.html','w').write(html.replace('__VERSION__',version).replace('/*APP*/',js))
 PY
 rm ../docs/app.js
 cp sw.src.js ../docs/sw.js
