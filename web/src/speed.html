@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>フィルム継ぎ 速さの計測</title>
+<meta name="theme-color" content="#14110f">
+<link rel="icon" href="icon-180.png">
+<style>
+:root{--bg:#14110f;--ink:#f3eadf;--dim:#a89b8c;--card:#211c18;--line:#3a322b;--acc:#e8862e}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 -apple-system,"Hiragino Sans","Noto Sans JP",system-ui,sans-serif;
+  padding:calc(env(safe-area-inset-top) + 24px) 16px calc(env(safe-area-inset-bottom) + 32px)}
+main{max-width:640px;margin:0 auto}
+h1{font-size:26px;line-height:1.25;margin:0 0 8px}
+h2{font-size:15px;margin:24px 0 8px;color:var(--dim)}
+p,li{color:var(--dim)} p{margin:0 0 12px} ul{margin:0 0 20px;padding-left:1.2em}
+.btn{position:relative;display:flex;align-items:center;justify-content:center;width:100%;min-height:56px;border:0;border-radius:14px;background:var(--acc);color:#1a0f05;font-family:inherit;font-size:17px;font-weight:700;line-height:1.2;cursor:pointer}
+.btn.off{opacity:.4}
+.btn input{position:absolute;width:1px;height:1px;opacity:0}
+.btn:focus-within,.btn:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.prog{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:16px}
+#bar{height:100%;width:0;background:var(--acc)}
+#status{min-height:1.6em;margin-top:8px}
+#verdict{color:var(--ink);font-size:19px;font-weight:700;margin-top:24px}
+table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:10px 4px;border-bottom:1px solid var(--line)} th{color:var(--dim);font-weight:500}
+th:first-child,td:first-child{text-align:left}
+td:nth-child(2),td:nth-child(3){white-space:nowrap}
+#shots{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+figure{margin:0} figure canvas{width:100%;border-radius:8px;display:block} figcaption{font-size:13px;color:var(--dim);margin-top:4px}
+textarea{width:100%;height:180px;background:var(--card);color:var(--dim);border:1px solid var(--line);border-radius:12px;padding:12px;font:12px/1.5 ui-monospace,Menlo,monospace;margin-bottom:12px}
+</style>
+</head>
+<body>
+<main>
+  <h1>書き出しの速さを比べる</h1>
+  <p>Dehancerの動画を1本選ぶと、4通りのやり方で順番に書き出して、速さと色を比べます。</p>
+  <ul>
+    <li>7秒くらいより長い動画がおすすめです（はじめの120コマを使います）。</li>
+    <li>終わるまで、この画面を開いたままにしてください。</li>
+    <li>動画はこのiPhoneの中だけで処理し、どこにも送りません。</li>
+  </ul>
+  <label id="pickbox" class="btn">動画を選んで計測する<input id="pick" type="file" accept="video/*,.mov,.mp4"></label>
+  <div class="prog"><div id="bar"></div></div>
+  <p id="status" role="status"></p>
+  <section id="result" hidden>
+    <p id="verdict"></p>
+    <table><thead><tr><th>やり方</th><th>時間</th><th>速さ</th><th>大きさ</th></tr></thead><tbody id="rows"></tbody></table>
+    <h2>出来上がりの色（A と同じに見えるか）</h2>
+    <div id="shots"></div>
+    <h2>くわしい結果</h2>
+    <textarea id="text" readonly aria-label="くわしい結果"></textarea>
+    <button id="copy" class="btn" type="button">結果をコピー</button>
+  </section>
+</main>
+<script>/*APP*/</script>
+</body>
+</html>
