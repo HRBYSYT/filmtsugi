@@ -35,7 +35,8 @@ async function addFiles(files) {
       if (!vt) throw new Error('映像トラックがありません');
       if (!(await vt.canDecode())) throw new Error('この端末では読めない形式です');
       c.dur = await vt.computeDuration();
-      c.shot = await shotDate(input, file);
+      const shot = await shotDate(input, file);
+      c.shot = shot.day; c.clock = shot.clock; c.at = shot.at;
       const sink = new CanvasSink(vt, { width: 240 });
       const w = await sink.getCanvas(await vt.getFirstTimestamp());
       c.thumb = await toDataURL(w.canvas);
@@ -48,25 +49,49 @@ async function addFiles(files) {
 }
 
 
-// ---------- 撮影日 ----------
-// 1) 動画の中の撮影日時（撮った場所の日付のまま） 2) ファイル名の dehancer-<ミリ秒>
-// 3) 動画の作成日時 4) ファイルの更新日時
+// ---------- 撮影日時 ----------
+// 返すもの: day 撮影日 / clock 撮影時刻（表示用） / at 並べ替え用の時刻（ミリ秒。はっきりしないときは null）
+// 1) 動画の中の撮影日時（撮った場所の時刻のまま） 2) ファイル名の dehancer-<ミリ秒>
+// 3) 動画の作成日時 4) ファイルの更新日時 の順に探す
 async function shotDate(input, file) {
-  const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  try {
-    const tags = await input.getMetadataTags();
-    const cd = tags.raw && tags.raw['com.apple.quicktime.creationdate'];
-    const m = typeof cd === 'string' && cd.match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (m) return `${m[1]}-${m[2]}-${m[3]}`;
-    const fm = file.name.match(/(\d{13})/);
-    if (fm) {
-      const d = new Date(+fm[1]);
-      if (d.getFullYear() > 2000 && d.getFullYear() < 2100) return ymd(d);
-    }
-    if (tags.date instanceof Date && !isNaN(tags.date) && tags.date.getFullYear() > 1971) return ymd(tags.date);
-  } catch (e) { /* 読めなければ次へ */ }
-  return file.lastModified ? ymd(new Date(file.lastModified)) : null;
+  const two = (n) => String(n).padStart(2, '0');
+  const ymd = (d) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+  const hm = (d) => `${d.getHours()}:${two(d.getMinutes())}`;
+  let tags = {};
+  try { tags = await input.getMetadataTags(); } catch (e) { /* 読めなければ次へ */ }
+  // ファイル名の時刻は撮り始めた時刻。動画の中の撮影日時は保存し終えた時刻で十数秒遅いので、あればファイル名の方を使う
+  const fm = file.name.match(/(\d{13})/), named = fm ? new Date(+fm[1]) : null;
+  const byName = named && named.getFullYear() > 2000 && named.getFullYear() < 2100 ? named : null;
+  const cd = tags.raw && tags.raw['com.apple.quicktime.creationdate'];
+  const m = typeof cd === 'string' && cd.match(/^(\d{4}-\d{2}-\d{2})(?:T(\d{2}):(\d{2}):\d{2}(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?/);
+  if (m) {
+    const zone = m[4] && m[4].replace(/^([+-]\d{2})(\d{2})$/, '$1:$2');
+    const inside = zone ? Date.parse(m[0].slice(0, -m[4].length) + zone) : NaN;
+    if (isNaN(inside)) return { day: m[1], clock: m[2] ? `${+m[2]}:${m[3]}` : null, at: byName ? +byName : null };
+    // 表示も並べ替えと同じ時刻にそろえる（撮った場所の時刻のまま）
+    const at = byName ? +byName : inside, there = new Date(at + (Date.parse(m[0].slice(0, 19) + 'Z') - inside)).toISOString();
+    return { day: there.slice(0, 10), clock: `${+there.slice(11, 13)}:${there.slice(14, 16)}`, at };
+  }
+  if (byName) return { day: ymd(byName), clock: hm(byName), at: +byName };
+  const made = tags.date instanceof Date && !isNaN(tags.date) && tags.date.getFullYear() > 1971 ? tags.date : null;
+  if (made) {
+    // 写真アプリから選ぶと、作成日時が「今変換した時刻」になることがある。取り込む直前の時刻なら信用しない
+    const fresh = Math.abs(Date.now() - made) < 3600e3;
+    return { day: ymd(made), clock: fresh ? null : hm(made), at: fresh ? null : +made };
+  }
+  return { day: file.lastModified ? ymd(new Date(file.lastModified)) : null, clock: null, at: null };
 }
+
+// 撮影日時の古い順に並べる。日時がはっきりしない動画は、今の順番のまま最後に置く
+$('#sort').addEventListener('click', () => {
+  if (drag) return;
+  const known = clips.filter((c) => c.at != null).sort((a, b) => a.at - b.at), rest = clips.filter((c) => c.at == null);
+  const order = [...known, ...rest], same = order.every((c, i) => c === clips[i]);
+  clips.splice(0, clips.length, ...order);
+  render();
+  $('#sortnote').textContent = (!known.length ? '撮影日時の分かる動画がないので、並べ替えていません。'
+    : (same ? 'もう撮影日時の順に並んでいます。' : '撮影日時の古い順に並べました。') + (rest.length ? `日時がはっきりしない${rest.length}本は最後に置きました。` : ''));
+});
 
 // いちばん多い撮影日（同数なら早い日）→ Dehancer_YYMMDD
 function outputName(list) {
@@ -98,7 +123,7 @@ function render() {
       <span class="thumb" data-grip>${c.thumb ? `<img src="${c.thumb}" alt="">` : ''}</span>
       <span class="meta">
         <span class="name">${esc(c.name)}</span>
-        <span class="sub">${c.err ? '<b class="err">' + esc(c.err) + '</b>' : c.dur != null ? c.dur.toFixed(1) + ' 秒' + (c.shot ? ' ・ ' + c.shot.replace(/-/g, '/') + ' 撮影' : '') : '読み込み中…'}</span>
+        <span class="sub">${c.err ? '<b class="err">' + esc(c.err) + '</b>' : c.dur != null ? c.dur.toFixed(1) + ' 秒' + (c.shot ? ' ・ ' + c.shot.replace(/-/g, '/') + (c.clock ? ' ' + c.clock : '') + ' 撮影' : '') : '読み込み中…'}</span>
       </span>
       <span class="btns">
         <button class="ic" data-act="del" aria-label="削除">×</button>
@@ -106,6 +131,9 @@ function render() {
       </span>
     </li>`).join('');
   $('#empty').hidden = clips.length > 0;
+  $('#sort').hidden = clips.length < 2;
+  $('#sort').disabled = clips.some((c) => !c.err && c.dur == null); // 読み込みが終わってから
+  $('#sortnote').textContent = '';
   const single = clips.length === 1;
   const shiftOn = $('#shift').checked;
   // 1本だけのときは「1コマずらし」だけをする
