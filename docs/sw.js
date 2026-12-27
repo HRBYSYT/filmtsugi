@@ -1,5 +1,5 @@
 // 公開するたびに VERSION を上げる（build.sh が index.html にも同じ番号を入れる）
-const VERSION = 18;
+const VERSION = 19;
 const CACHE = 'filmtsugi-v' + VERSION;
 const FILES = ['./', 'index.html', 'manifest.json', 'icon-180.png', 'icon-512.png'];
 

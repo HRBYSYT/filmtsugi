@@ -50,6 +50,15 @@ button,.add{font:inherit;color:inherit;border:0;cursor:pointer}
 .add:focus-within,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 .opt{display:flex;gap:10px;align-items:flex-start;font-size:14px;color:var(--dim);padding:6px 2px}
 .opt input{width:22px;height:22px;margin:0;accent-color:var(--acc);flex:none}
+.fmt{border:0;margin:8px 0 16px;padding:0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.fmt legend{font-size:14px;color:var(--dim);padding:0 2px 6px}
+.fmt label{display:flex;gap:10px;align-items:center;min-height:56px;padding:8px 12px;background:var(--card);border:1px solid var(--line);border-radius:12px;cursor:pointer}
+.fmt label:has(:checked){border-color:var(--acc)}
+.fmt label:has(:disabled){opacity:.45;cursor:default}
+.fmt label:focus-within{outline:2px solid var(--acc);outline-offset:2px}
+.fmt input{width:20px;height:20px;margin:0;accent-color:var(--acc);flex:none}
+.fmt b,.fmt small{display:block;line-height:1.4}
+.fmt small{font-size:12px;color:var(--dim)}
 .go{width:100%;min-height:56px;border-radius:14px;background:var(--acc);color:#1a0f05;font-size:18px;font-weight:700}
 .go:disabled{background:#4a3e33;color:#8d7f70}
 .prog{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:14px}
@@ -89,6 +98,11 @@ details ul{padding-left:1.2em;margin:8px 0}
     <span>上下に見えるコマを1コマずつずらす（本物のフィルムのように、上に前のコマ・下に次のコマが見える。全体の最初と最後の1コマは消えます）</span></label>
   <label class="opt"><input id="swap" type="checkbox">
     <span>フィルムの流れを逆にする（次のコマを下ではなく上に見せる）</span></label>
+  <fieldset class="fmt">
+    <legend>書き出す形式</legend>
+    <label><input type="radio" name="fmt" id="avc" checked><span><b>H.264</b><small>どこでも再生できる</small></span></label>
+    <label><input type="radio" name="fmt" id="hevc"><span><b>HEVC</b><small id="hevcnote">画質はほぼ同じで約4割小さい</small></span></label>
+  </fieldset>
   <p id="singlehint" class="hint" hidden>動画が1本のときは、「1コマずつずらす」をオンにすると書き出せます。</p>
   <button id="go" class="go" disabled>繋げる</button>
   <div class="prog"><div id="bar"></div></div>
@@ -113,6 +127,7 @@ details ul{padding-left:1.2em;margin:8px 0}
     <li>写真アプリから選ぶとiPhoneが動画を圧縮することがあります。画質を保ちたいときは、先に「ファイル」に保存してから「ブラウズ」で選んでください。</li>
     <li>ホーム画面に追加すると、次からは電波がなくても使えます。</li>
     <li>動画の大きさは1本目に合わせます。</li>
+    <li>書き出す形式は、ふだんは「H.264」で大丈夫です。本数が多くてファイルが大きくなるときは「HEVC」が便利です。iPhoneやMacではそのまま使えますが、古いWindowsパソコンなどでは再生できないことがあります。</li>
     <li>ファイル名は「Dehancer_撮影日」です。撮影日は、繋いだ動画の中でいちばん多い日付になります。「ビデオを保存」で写真アプリに入れても、名前はそのまま残ります。</li>
   </ul>
 </details>

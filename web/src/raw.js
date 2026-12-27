@@ -2,7 +2,7 @@
 // キャンバスを通すやり方に比べて、iPhone 13 mini で約3.8倍、iPhone 17 で約6.5倍速い（2026-12の計測）
 import { VideoSampleSink, VideoSampleSource, VideoSample, QUALITY_VERY_HIGH } from 'mediabunny';
 // 書き出したデータに記録された色の情報を読むため、ライブラリの中の関数を直接使う（公開されていないので、更新するときは注意）
-import { deserializeAvcDecoderConfigurationRecord, parseAvcSps } from '../node_modules/mediabunny/dist/modules/src/codec-data.js';
+import { deserializeAvcDecoderConfigurationRecord, deserializeHevcDecoderConfigurationRecord, parseAvcSps, parseHevcSps } from '../node_modules/mediabunny/dist/modules/src/codec-data.js';
 import { COLOR_PRIMARIES_MAP_INVERSE as PRIMARIES, TRANSFER_CHARACTERISTICS_MAP_INVERSE as TRANSFER, MATRIX_COEFFICIENTS_MAP_INVERSE as MATRIX } from '../node_modules/mediabunny/dist/modules/src/misc.js';
 
 const clamp = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
@@ -56,11 +56,13 @@ export function rawPipe(kind, pitch, codec) {
   // そのままファイルに書くと再生したときに色が変わるおそれがあるので、データ自体に記録された値に直す
   const onEncodedPacket = (_, meta) => {
     const d = meta && meta.decoderConfig;
-    if (!d || codec !== 'avc') return;
+    if (!d) return;
     let vui = null;
     try {
       const b = d.description, bytes = ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : new Uint8Array(b);
-      vui = parseAvcSps(deserializeAvcDecoderConfigurationRecord(bytes).sequenceParameterSets[0]);
+      vui = codec === 'hevc'
+        ? parseHevcSps(deserializeHevcDecoderConfigurationRecord(bytes).arrays.find((a) => a.nalUnitType === 33).nalUnits[0]) // 33 = SPS
+        : parseAvcSps(deserializeAvcDecoderConfigurationRecord(bytes).sequenceParameterSets[0]);
     } catch (e) { console.warn(e); }
     const told = vui && vui.matrixCoefficients !== 2;
     d.colorSpace = told ? {

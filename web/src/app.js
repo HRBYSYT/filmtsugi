@@ -319,7 +319,7 @@ async function run() {
   await keepAwake(true);
   const cleanup = []; // 書き出しのために開いたもの。終わっても失敗しても、必ず閉じる
   try {
-    await stitch($('#swap').checked, $('#shift').checked, cleanup);
+    await stitch($('#swap').checked, $('#shift').checked, $('#hevc').checked ? 'hevc' : 'avc', cleanup);
   } catch (e) {
     console.error(e);
     setStatus(wentBackground
@@ -658,7 +658,7 @@ function isClear(profiles, H) {
     && Math.abs(base - (H - pitch) / 2) < H * 0.015;                                // コマが画面の真ん中にある
 }
 
-async function stitch(swap, shift, cleanup) {
+async function stitch(swap, shift, wanted, cleanup) {
   setStatus('準備中…', 0);
   const list = clips.slice(); // 書き出し中に一覧を変えても影響しないように、今の並びを写しておく
   const inputs = []; // { file, first: 最初の時刻, len: 長さ, audio: 音があるか, audioOK: その音を読めるか }
@@ -719,8 +719,8 @@ async function stitch(swap, shift, cleanup) {
 
   // 出力の準備（できれば端末のストレージに直接書く）
   resultName = outputName(list);
-  const vcodec = await getFirstEncodableVideoCodec(['avc', 'hevc'], { width: W, height: H });
-  if (!vcodec) throw new Error('この端末では動画を書き出せません');
+  const vcodec = await getFirstEncodableVideoCodec([wanted], { width: W, height: H });
+  if (!vcodec) throw new Error(`この端末では、この大きさの動画を${wanted === 'hevc' ? 'HEVC' : 'H.264'}で書き出せません。もう一方の形式を選んでください`);
   const disk = await openDiskWriter();
   let finished = false;
   if (disk) cleanup.push(() => finished || disk.abort());
@@ -1065,6 +1065,13 @@ $('#clearcache').addEventListener('click', async () => {
   try { localStorage.removeItem('filmtsugi-last'); localStorage.removeItem('filmtsugi-run'); } catch (_) {}
   await showCacheSize();
   setStatus('キャッシュを消しました。', 0);
+});
+
+// HEVC で書き出せない端末では選べないようにする
+getFirstEncodableVideoCodec(['hevc'], { width: 1920, height: 1440 }).catch(() => null).then((c) => {
+  if (c) return;
+  $('#hevc').disabled = true;
+  $('#hevcnote').textContent = 'この端末では使えません';
 });
 
 render();
