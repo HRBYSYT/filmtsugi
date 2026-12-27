@@ -13,14 +13,15 @@ const MAX_FRAMES = 90, SKIP = 15, STALL_MS = 20000; // はじめの15コマは�
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const median = (v) => { v.sort((x, y) => x - y); return v[v.length >> 1]; };
 
+// （WebGLで全部描くやり方は、iPhoneのSafariがページごと落ちたので外した）
 const METHODS = [
   { id: 'A', name: '今のやり方', codec: 'avc', make: canvasPipe(false) },
-  { id: 'B', name: '色合わせだけGPU', codec: 'avc', make: canvasPipe(true) },
-  { id: 'C', name: '全部GPU', codec: 'avc', make: glPipe },
-  { id: 'D', name: '全部GPU＋HEVC', codec: 'hevc', make: glPipe },
+  { id: 'E', name: '調べる処理をまとめる', codec: 'avc', make: canvasPipe(true) },
+  { id: 'F', name: '画像に変えずに直接つなぐ', codec: 'avc', make: rawPipe },
+  { id: 'G', name: 'F＋HEVC', codec: 'hevc', make: rawPipe },
 ];
 
-// ---------- 今のアプリの描き方（A）と、黒合わせで画素を読み戻さない描き方（B） ----------
+// ---------- 今のアプリの描き方（A）と、縮小をGPUに任せて読み戻しを1回にまとめる描き方（E） ----------
 function canvasPipe(gpu) {
   return (W, H, pitch, codec) => {
     const mk = () => { const c = document.createElement('canvas'); c.width = W; c.height = H; return c; };
@@ -38,13 +39,37 @@ function canvasPipe(gpu) {
       if (add.some(Boolean)) fill('lighter', `rgb(${add})`);
       ctx.globalCompositeOperation = 'source-over';
     };
+    // 全体の縮小(320x240)・右端の黒(8x96)・コマ枠を探す帯(320xH) を1枚に並べて、一度に読む
+    const sheet = document.createElement('canvas'), LW = 328; let data = null;
+    if (gpu) { sheet.width = LW; sheet.height = 240 + H; }
+    const lookOnce = (cv) => {
+      const c = sheet.getContext('2d'), x0 = Math.floor(W * 0.26), x1 = Math.floor(W * 0.83);
+      c.drawImage(cv, 0, 0, W, H, 0, 0, 320, 240);
+      c.drawImage(cv, Math.round(W * 0.935), 0, Math.round(W * 0.05), H, 320, 0, 8, 96);
+      c.drawImage(cv, x0, 0, x1 - x0, H, 0, 240, 320, H);
+      data = c.getImageData(0, 0, LW, 240 + H).data;
+      const g = new Uint8Array(320 * 240 * 3);
+      for (let y = 0, j = 0; y < 240; y++) for (let x = 0, i = y * LW * 4; x < 320; x++, i += 4) { g[j++] = data[i]; g[j++] = data[i + 1]; g[j++] = data[i + 2]; }
+      return g;
+    };
+    const measured = () => {
+      const profile = new Float32Array(H), ch = [[], [], []];
+      for (let y = 0; y < H; y++) {
+        let sum = 0;
+        for (let x = 0, i = (240 + y) * LW * 4; x < 320; x++, i += 4) sum += data[i] + data[i + 1] + data[i + 2];
+        profile[y] = sum / 960;
+      }
+      for (let y = 0; y < 96; y++) for (let x = 0, i = (y * LW + 320) * 4; x < 8; x++, i += 4) for (let c = 0; c < 3; c++) ch[c].push(data[i + c]);
+      return { profile, black: ch.map(median) };
+    };
     return {
       src,
       open: (vt) => new CanvasSink(vt, { width: W, height: H, fit: 'cover', poolSize: 2 }).canvases(),
-      look(wc) { used.add(wc.canvas); return signature(wc.canvas, W, H, sigCv); },
+      look(wc) { used.add(wc.canvas); return gpu ? lookOnce(wc.canvas) : signature(wc.canvas, W, H, sigCv); },
       keep(wc) {
         const cv = pool[pi++ % pool.length];
         cv.getContext('2d').drawImage(wc.canvas, 0, 0, W, H);
+        if (gpu) return { cv, ...measured() };
         return { cv, profile: rowProfile(cv, W, H, scratch), black: gapColor(cv, W, H, small) };
       },
       draw(cur, up, down) {
@@ -55,119 +80,94 @@ function canvasPipe(gpu) {
         if (gpu) { const y = Math.round(cur.top + pitch); shiftBlack(0, Math.round(cur.top), a); shiftBlack(y, H - y, b); }
       },
       add: (t, d) => src.add(t, d),
-      close: () => release([canvas, ...pool, ...used]),
+      close: () => release([canvas, sheet, ...pool, ...used]),
     };
   };
 }
 
-// ---------- 全部GPU（C・D）: 映像をテクスチャのまま扱い、読み戻すのは調べもの用の小さな画像だけ ----------
-const VS = `#version 300 es
-void main() { gl_Position = vec4(vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0), 0.0, 1.0); }`;
-// 320幅の小さな画像1枚に、全体の縮小（240行）・各行の明るさ（H個）・右端の黒（768個）を並べる
-const FS_LOOK = `#version 300 es
-precision highp float; precision highp int;
-uniform sampler2D img; uniform ivec2 size; uniform int rows; out vec4 o;
-void main() {
-  ivec2 p = ivec2(gl_FragCoord.xy); vec2 S = vec2(size);
-  if (p.y < 240) {
-    vec2 cell = S / vec2(320.0, 240.0); ivec2 n = ivec2(ceil(cell / 2.0)); vec3 sum = vec3(0.0);
-    for (int j = 0; j < n.y; j++) for (int i = 0; i < n.x; i++)
-      sum += textureLod(img, (vec2(p) + (vec2(i, j) + 0.5) / vec2(n)) * cell / S, 0.0).rgb;
-    o = vec4(sum / float(n.x * n.y), 1.0);
-  } else if (p.y < 240 + rows) {
-    int y = p.x + (p.y - 240) * 320;
-    if (y >= size.y) { o = vec4(0.0); return; }
-    int x0 = int(floor(S.x * 0.26)), x1 = int(floor(S.x * 0.83)); vec3 sum = vec3(0.0); int c = 0;
-    for (int x = x0; x < x1; x += 2) { sum += textureLod(img, vec2(float(x) + 1.0, float(y) + 0.5) / S, 0.0).rgb; c++; }
-    float v = dot(sum, vec3(1.0)) / 3.0 / float(c) * 255.0;            // 暗い所の細かい差を残すため、2つの値に分けて渡す
-    o = vec4(floor(v) / 255.0, floor(fract(v) * 255.0 + 0.5) / 255.0, 0.0, 1.0);
-  } else {
-    int k = p.x + (p.y - 240 - rows) * 320; vec2 q = vec2(k % 8, k / 8);
-    o = vec4(texelFetch(img, ivec2(S * vec2(0.935 + 0.05 * (q.x + 0.5) / 8.0, (q.y + 0.5) / 96.0)), 0).rgb, 1.0);
-  }
-}`;
-const FS_DRAW = `#version 300 es
-precision highp float; precision highp int;
-uniform sampler2D cur, up, down; uniform int H, topEnd, topFrom, botAt, botFrom; uniform vec3 addUp, addDown; out vec4 o;
-void main() {
-  ivec2 p = ivec2(int(gl_FragCoord.x), H - 1 - int(gl_FragCoord.y)); vec3 c;
-  if (p.y < topEnd) c = texelFetch(up, ivec2(p.x, p.y + topFrom), 0).rgb + addUp;
-  else if (p.y >= botAt) c = texelFetch(down, ivec2(p.x, p.y - botAt + botFrom), 0).rgb + addDown;
-  else c = texelFetch(cur, p, 0).rgb;
-  o = vec4(clamp(c, 0.0, 1.0), 1.0);
-}`;
-function glPipe(W, H, pitch, codec) {
-  const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
-  const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
-  if (!gl) throw new Error('WebGL2 が使えません');
-  const program = (fs) => {
-    const p = gl.createProgram();
-    for (const [type, text] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, fs]]) {
-      const s = gl.createShader(type); gl.shaderSource(s, text); gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(s));
-      gl.attachShader(p, s);
-    }
-    gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('program: ' + gl.getProgramInfoLog(p));
-    const at = {}; return { p, u: (n) => (at[n] ??= gl.getUniformLocation(p, n)) };
-  };
-  const texture = () => {
-    const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
-    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
-    return t;
-  };
-  const look = program(FS_LOOK), draw = program(FS_DRAW);
-  gl.bindVertexArray(gl.createVertexArray());
-  const rows = Math.ceil(H / 320), LH = 240 + rows + 3, buf = new Uint8Array(320 * LH * 4);
-  gl.activeTexture(gl.TEXTURE0);
-  const small = texture(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 320, LH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-  const fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, small, 0);
-  const pool = Array.from({ length: 4 }, texture);
+// ---------- 画像に変えずに直接つなぐ（F・G） ----------
+// 動画の中身は「明るさ(Y)＋色(U,V)」で入っている。キャンバス（RGB）を通さず、そのまま上下の帯を入れ替えて渡す
+function rawPipe(W, H, pitch, codec) {
   const src = new VideoSampleSource({ codec, bitrate: QUALITY_VERY_HIGH });
-  let pi = 0;
-  const bind = (unit, t) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); };
+  const pool = [null, null, null, null];
+  let pi = 0, out = null, format = '', layout = null, color = null, P = null;
+  const range = (n, from, to) => Array.from({ length: n }, (_, k) => Math.min(to - 1, Math.floor(from + (to - from) * (k + 0.5) / n)));
+  const x9 = range(960, 0, W), y9 = range(720, 0, H); // 320x240 の1マスにつき 3x3 か所を見る
+  const setup = (lay) => {
+    layout = lay.map(({ offset, stride }) => ({ offset, stride }));
+    const [y, u, v] = layout;
+    // P: Y・U・V それぞれの 開始位置 / 1行の長さ / 間隔。NV12 は U と V が交互に並ぶ
+    if (format === 'NV12') P = [{ o: y.offset, s: y.stride, d: 1 }, { o: u.offset, s: u.stride, d: 2 }, { o: u.offset + 1, s: u.stride, d: 2 }];
+    else if (format === 'I420') P = [{ o: y.offset, s: y.stride, d: 1 }, { o: u.offset, s: u.stride, d: 1 }, { o: v.offset, s: v.stride, d: 1 }];
+    else throw new Error('この動画の形式（' + format + '）には対応していません');
+  };
+  const scale = () => (color.fullRange ? [1, 0, 1] : [255 / 219, 16, 255 / 224]);
+  const clamp = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
+  // nb の from 行目からを、出来上がりの at 行目から n 行分写す。add は明るさ・色ごとの足し算（黒を合わせる）
+  const paste = (nb, from, at, n, add) => {
+    const tables = add.map((k) => (k ? Uint8Array.from({ length: 256 }, (_, i) => clamp(i + k)) : null));
+    P.forEach((p, c) => {
+      const half = c ? 1 : 0, a = at + half >> half, b = at + n + half >> half, sy = from >> half, w = W >> half, t = tables[c];
+      for (let y = a, k = 0; y < b; y++, k++) {
+        const i = p.o + Math.min((H >> half) - 1, sy + k) * p.s, j = p.o + y * p.s;
+        if (!t && p.d === 1) out.set(nb.subarray(i, i + w), j);
+        else for (let x = 0; x < w * p.d; x += p.d) out[j + x] = t ? t[nb[i + x]] : nb[i + x];
+      }
+    });
+  };
   return {
     src,
     open: (vt) => new VideoSampleSink(vt).samples(),
-    look(sample) {
-      const frame = sample.toVideoFrame();
-      bind(0, pool[pi % pool.length]);
-      try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame); } finally { frame.close(); sample.close(); }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, 320, LH); gl.useProgram(look.p);
-      gl.uniform1i(look.u('img'), 0); gl.uniform2i(look.u('size'), W, H); gl.uniform1i(look.u('rows'), rows);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.readPixels(0, 0, 320, LH, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-      const g = new Uint8Array(320 * 240 * 3);
-      for (let i = 0, j = 0; j < g.length; i += 4) { g[j++] = buf[i]; g[j++] = buf[i + 1]; g[j++] = buf[i + 2]; }
+    async look(sample) {
+      let buf;
+      try {
+        if (!format) { format = sample.format; const { primaries, transfer, matrix, fullRange } = sample.colorSpace; color = { primaries, transfer, matrix, fullRange }; }
+        const size = sample.allocationSize(), k = pi % pool.length;
+        if (!pool[k] || pool[k].length !== size) pool[k] = new Uint8Array(size);
+        if (!out || out.length !== size) out = new Uint8Array(size);
+        buf = pool[k];
+        const lay = await sample.copyTo(buf);
+        if (!P) setup(lay);
+      } finally { sample.close(); }
+      const [Y, U, V] = P, [ky, y0, kc] = scale(), g = new Uint8Array(320 * 240 * 3);
+      for (let cy = 0, j = 0; cy < 240; cy++) {
+        const r0 = Y.o + y9[cy * 3] * Y.s, r1 = Y.o + y9[cy * 3 + 1] * Y.s, r2 = Y.o + y9[cy * 3 + 2] * Y.s, h = y9[cy * 3 + 1] >> 1, ru = U.o + h * U.s, rv = V.o + h * V.s;
+        for (let cx = 0; cx < 320; cx++) {
+          const a = x9[cx * 3], b = x9[cx * 3 + 1], c = x9[cx * 3 + 2];
+          const l = ((buf[r0 + a] + buf[r0 + b] + buf[r0 + c] + buf[r1 + a] + buf[r1 + b] + buf[r1 + c] + buf[r2 + a] + buf[r2 + b] + buf[r2 + c]) / 9 - y0) * ky;
+          const u = (buf[ru + (b >> 1) * U.d] - 128) * kc, v = (buf[rv + (b >> 1) * V.d] - 128) * kc;
+          g[j++] = clamp(l + 1.5748 * v); g[j++] = clamp(l - 0.1873 * u - 0.4681 * v); g[j++] = clamp(l + 1.8556 * u);
+        }
+      }
       return g;
     },
     keep() {
-      const profile = new Float32Array(H), at = 320 * 240 * 4, m = at + rows * 320 * 4, ch = [[], [], []];
-      for (let y = 0; y < H; y++) profile[y] = buf[at + y * 4] + buf[at + y * 4 + 1] / 255;
-      for (let k = 0; k < 768; k++) for (let c = 0; c < 3; c++) ch[c].push(buf[m + k * 4 + c]);
-      return { cv: pool[pi++ % pool.length], profile, black: ch.map(median) };
+      const buf = pool[pi++ % pool.length], [Y, U, V] = P, [ky, y0, kc] = scale(), profile = new Float32Array(H), ch = [[], [], []];
+      const x0 = Math.floor(W * 0.26), x1 = Math.floor(W * 0.83), n = Math.ceil((x1 - x0) / 2), c0 = x0 >> 1, c1 = x1 >> 1, cn = Math.ceil((c1 - c0) / 4);
+      let tint = 0;
+      for (let y = 0; y < H; y++) {
+        let l = 0, u = 0, v = 0;
+        for (let x = x0, r = Y.o + y * Y.s; x < x1; x += 2) l += buf[r + x];
+        if (!(y & 1)) { // 赤・緑・青の平均 ＝ 明るさ ＋ 0.5561×U ＋ 0.3689×V
+          for (let x = c0, r = U.o + (y >> 1) * U.s, q = V.o + (y >> 1) * V.s; x < c1; x += 4) { u += buf[r + x * U.d]; v += buf[q + x * V.d]; }
+          tint = (0.5561 * (u / cn - 128) + 0.3689 * (v / cn - 128)) * kc;
+        }
+        profile[y] = Math.max(0, (l / n - y0) * ky + tint);
+      }
+      P.forEach((p, c) => { for (const y of range(96, 0, H)) for (const x of range(8, W * 0.935, W * 0.985)) ch[c].push(buf[c ? p.o + (y >> 1) * p.s + (x >> 1) * p.d : p.o + y * p.s + x]); });
+      return { cv: buf, profile, black: ch.map(median) };
     },
     draw(cur, up, down) {
-      const h = Math.round(cur.top), a = blackShift(cur, up).map((v) => v / 255), b = blackShift(cur, down).map((v) => v / 255);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H); gl.useProgram(draw.p);
-      bind(0, cur.cv); bind(1, up.cv); bind(2, down.cv);
-      const I = (n, v) => gl.uniform1i(draw.u(n), v);
-      I('cur', 0); I('up', 1); I('down', 2); I('H', H);
-      I('topEnd', h); I('topFrom', Math.max(0, Math.round(up.top + pitch) - h));
-      I('botAt', Math.round(cur.top + pitch)); I('botFrom', Math.round(down.top));
-      gl.uniform3f(draw.u('addUp'), ...a); gl.uniform3f(draw.u('addDown'), ...b);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      const h = Math.round(cur.top), b = Math.round(cur.top + pitch);
+      out.set(cur.cv);
+      paste(up.cv, Math.max(0, Math.round(up.top + pitch) - h), 0, h, blackShift(cur, up));
+      paste(down.cv, Math.round(down.top), b, H - b, blackShift(cur, down));
     },
     async add(t, d) {
-      const s = new VideoSample(new VideoFrame(canvas, { timestamp: Math.round(t * 1e6), duration: Math.round(d * 1e6) }), { timestamp: t, duration: d });
+      const s = new VideoSample(new VideoFrame(out, { format, codedWidth: W, codedHeight: H, layout, colorSpace: color, timestamp: Math.round(t * 1e6), duration: Math.round(d * 1e6) }), { timestamp: t, duration: d });
       try { await src.add(s); } finally { s.close(); }
     },
-    close() {
-      const e = gl.getError();
-      gl.getExtension('WEBGL_lose_context')?.loseContext(); release([canvas]);
-      if (e) throw new Error('WebGL error ' + e);
-    },
+    close() {},
   };
 }
 
@@ -182,12 +182,13 @@ async function runOnce(method, file, info, alive, progress) {
     out.addVideoTrack(pipe.src);
     let start = 0;
     await out.start();
-    let prev = null, cur = null, last = null, lastSig = null, lastTop = null, converted = false, recent = [], frames = 0, t = 0;
+    let prev = null, cur = null, last = null, lastSig = null, lastTop = null, converted = false, recent = [], frames = 0, t = 0, head = 0;
+    const tops = [];
     for await (const raw of pipe.open(clip.vt)) {
       if (alive.stop) { raw.close?.(); throw new Error('止まりました'); }
       alive.at = performance.now();
       const d = raw.duration > 0 ? raw.duration : 1 / 30;
-      const t0 = performance.now(), sig = pipe.look(raw), diff = lastSig ? frameDiff(sig, lastSig) : null;
+      const t0 = performance.now(), sig = await pipe.look(raw), diff = lastSig ? frameDiff(sig, lastSig) : null;
       let dup = false;
       if (diff != null) {
         if (diff < 0.06) dup = converted = true;
@@ -198,14 +199,15 @@ async function runOnce(method, file, info, alive, progress) {
       lastSig = sig;
       const f = pipe.keep(raw);
       f.d = d; f.top = lastTop = trackTop(f.profile, H, pitch, base, lastTop ?? base);
-      last = f;
+      last = f; tops.push(f.top);
       ms.look += performance.now() - t0;
+      if (!prev && cur) head = cur.d;
       if (prev) {
         const t1 = performance.now(); pipe.draw(cur, prev, f);
         const t2 = performance.now(); await pipe.add(t, cur.d);
         ms.draw += t2 - t1; ms.add += performance.now() - t2;
         t += cur.d; frames++;
-        if (frames % 10 === 0) progress(frames);
+        if (frames < 10 || frames % 10 === 0) progress(frames);
         if (frames === SKIP) start = performance.now();
         if (frames >= MAX_FRAMES) break;
       }
@@ -216,7 +218,7 @@ async function runOnce(method, file, info, alive, progress) {
     await out.finalize();
     done = true;
     const sec = (performance.now() - start) / 1000;
-    return { sec, fps: (frames - SKIP) / sec, frames, length: t, ms: Object.fromEntries(Object.entries(ms).map(([k, v]) => [k, v / frames])), buffer: out.target.buffer };
+    return { sec, fps: (frames - SKIP) / sec, frames, length: t, head, tops, ms: Object.fromEntries(Object.entries(ms).map(([k, v]) => [k, v / frames])), buffer: out.target.buffer };
   } finally {
     if (!done) await Promise.race([out.cancel().catch(() => {}), wait(2000)]);
     clip.close();
@@ -243,11 +245,11 @@ async function inspect(file) {
     let base = null, best = -Infinity;
     for (let y = 0; y < H; y++) if (sums[y] !== 0 && sums[y] > best) { best = sums[y]; base = y; }
     if (base == null || best / profiles.length <= 1) throw new Error('フィルムのコマ枠が見つかりません。Dehancerの動画を選んでください');
-    return { W, H, pitch, base, codec: vt.codec, len, rotated: await vt.getRotation() };
+    return { W, H, pitch, base, first, codec: vt.codec, len, rotated: await vt.getRotation() };
   } finally { clip.close(); }
 }
-async function pictures(buffer, W, H, times) {
-  const input = new Input({ source: new BlobSource(new Blob([buffer])), formats: ALL_FORMATS }), used = new Set();
+async function pictures(blob, W, H, times) {
+  const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS }), used = new Set();
   try {
     const vt = await input.getPrimaryVideoTrack(), sigs = [], sigCv = document.createElement('canvas');
     let view = '';
@@ -264,15 +266,15 @@ async function pictures(buffer, W, H, times) {
     return { sigs, view, note: `${await vt.getCodecParameterString()} ${c.primaries}/${c.transfer}/${c.matrix}/${c.fullRange ? 'full' : 'limited'}` };
   } finally { release(used); input.dispose(); }
 }
-function compare(a, b) { // 平均の色のずれ（赤・緑・青）と、画素ごとの差
+function compare(a, b) { // 真ん中のコマだけで比べる。平均の色のずれ（赤・緑・青）と、画素ごとの差
   const s = [0, 0, 0]; let abs = 0, n = 0;
-  a.forEach((x, k) => { const y = b[k]; for (let i = 0; i < x.length; i++) { const d = y[i] - x[i]; s[i % 3] += d; abs += Math.abs(d); n++; } });
+  a.forEach((x, k) => { const y = b[k]; for (let r = 45; r < 195; r++) for (let i = (r * 320 + 70) * 3, e = i + 210 * 3, c = 0; i < e; i++, c++) { const d = y[i] - x[i]; s[c % 3] += d; abs += Math.abs(d); n++; } });
   return { shift: s.map((v) => v / (n / 3)), abs: abs / n };
 }
 
 // ---------- 記録。ページが落ちても残るように、進み具合は localStorage、動画と画像は IndexedDB に置く ----------
 const KEY = 'filmtsugi-speed';
-const load = () => { try { const s = JSON.parse(localStorage.getItem(KEY)); return s && s.v === 2 ? s : null; } catch (_) { return null; } };
+const load = () => { try { const s = JSON.parse(localStorage.getItem(KEY)); return s && s.v === 3 ? s : null; } catch (_) { return null; } };
 const save = (s) => localStorage.setItem(KEY, JSON.stringify(s));
 let dbp = null;
 const db = () => (dbp ??= new Promise((ok, no) => {
@@ -298,7 +300,7 @@ $('#pick').addEventListener('change', async (e) => {
   const file = e.target.files[0]; e.target.value = '';
   if (!file) return;
   controls(true); $('#result').hidden = true; hidden = false;
-  const state = { v: 2, name: file.name, mb: file.size / 1e6, steps: [{ id: 'save', st: 'run' }, { id: 'look', st: 'todo' }] };
+  const state = { v: 3, name: file.name, mb: file.size / 1e6, steps: [{ id: 'save', st: 'run' }, { id: 'look', st: 'todo' }] };
   save(state); say('動画を読み込んでいます…', 0);
   try {
     await wipe(); await put('file', file);
@@ -364,18 +366,21 @@ async function runStep(state, step, file) {
   const { buffer, ...rest } = r; Object.assign(step, rest, { size: buffer.byteLength });
   if (hidden || await get('pic-' + step.id)) return;
   step.at = '色の確認'; save(state);
-  await put('pic-' + step.id, await pictures(buffer, W, H, [0.15, 0.5, 0.85].map((k) => r.length * k)));
+  const times = [0.15, 0.5, 0.85].map((k) => r.length * k);
+  await put('pic-' + step.id, await pictures(new Blob([buffer]), W, H, times));
+  if (!await get('pic-src')) await put('pic-src', await pictures(file, W, H, times.map((t) => state.info.first + r.head + t))); // 元の動画の同じコマ
 }
 
 // ---------- 結果 ----------
 const avg = (runs, f) => runs.reduce((s, r) => s + f(r), 0) / runs.length;
 async function finish(state, message) {
   controls(false); say(message, 1);
-  const { info, steps } = state, lines = ['フィルム継ぎ 計測結果 v2', `動画: ${state.mb.toFixed(1)}MB` + (info ? ` ${info.W}x${info.H} ${info.codec} ${info.len.toFixed(1)}秒` : '')];
+  const { info, steps } = state, lines = ['フィルム継ぎ 計測結果 v3', `動画: ${state.mb.toFixed(1)}MB` + (info ? ` ${info.W}x${info.H} ${info.codec} ${info.len.toFixed(1)}秒` : '')];
   for (const x of steps.slice(0, 2)) if (x.st !== 'ok') lines.push(`${label(x)}: ${x.st} ${x.err || ''}`);
   $('#rows').innerHTML = ''; $('#shots').innerHTML = ''; $('#verdict').textContent = '';
   const runsOf = (id) => steps.filter((x) => x.id === id && x.st === 'ok');
-  const base = runsOf('A').length ? avg(runsOf('A'), (r) => r.sec) : null, picA = info && await get('pic-A').catch(() => null);
+  const base = runsOf('A').length ? avg(runsOf('A'), (r) => r.sec) : null, origin = info && await get('pic-src').catch(() => null);
+  if (origin) lines.push('元: ' + origin.note);
   let top = null;
   for (const m of info ? METHODS : []) {
     const runs = runsOf(m.id), bad = steps.find((x) => x.id === m.id && (x.st === 'crash' || x.st === 'err'));
@@ -391,10 +396,14 @@ async function finish(state, message) {
       `   1コマの内訳ms 調べる${avg(runs, (r) => r.ms.look).toFixed(1)} 描く${avg(runs, (r) => r.ms.draw).toFixed(1)} 渡す${avg(runs, (r) => r.ms.add).toFixed(1)}`);
     if (!pic) continue;
     let cap = `${m.id}　${m.name}`;
-    if (picA && m.id !== 'A') {
-      const d = compare(picA.sigs, pic.sigs), off = Math.max(...d.shift.map(Math.abs));
-      cap += off < 1.5 ? '（色はほぼ同じ）' : `（色のずれ 最大${off.toFixed(1)}）`;
-      lines.push(`   色の差 赤緑青[${d.shift.map((v) => v.toFixed(2)).join(', ')}] 画素${d.abs.toFixed(2)}`);
+    if (m.id !== 'A' && runsOf('A').length) {
+      const a = runsOf('A')[0].tops, b = runs[0].tops, d = a.map((v, i) => Math.abs(v - b[i]));
+      lines.push(`   枠の位置 今との差 平均${(d.reduce((x, y) => x + y, 0) / d.length).toFixed(2)} 最大${Math.max(...d)}px${a.length === b.length ? '' : ' コマ数が違う ' + a.length + '/' + b.length}`);
+    }
+    if (origin) {
+      const d = compare(origin.sigs, pic.sigs), off = Math.max(...d.shift.map(Math.abs));
+      cap += off < 1.5 ? '（元の色とほぼ同じ）' : `（元の色とのずれ 最大${off.toFixed(1)}）`;
+      lines.push(`   元の動画との色の差 赤緑青[${d.shift.map((v) => v.toFixed(2)).join(', ')}] 画素${d.abs.toFixed(2)}`);
     }
     lines.push('   ' + pic.note);
     const fig = document.createElement('figure'), img = new Image(), c = document.createElement('figcaption');
