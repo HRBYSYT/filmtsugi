@@ -9,7 +9,7 @@ import {
 } from './.film.js';
 
 const $ = (s) => document.querySelector(s);
-const MAX_FRAMES = 120, STALL_MS = 20000;
+const MAX_FRAMES = 90, SKIP = 15, STALL_MS = 20000; // はじめの15コマは慣らしなので、時間に数えない
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const median = (v) => { v.sort((x, y) => x - y); return v[v.length >> 1]; };
 
@@ -172,7 +172,7 @@ function glPipe(W, H, pitch, codec) {
 }
 
 // ---------- 1回分の書き出し。コマの選び方と追いかけ方は、アプリの stitch() と同じ ----------
-async function runOnce(method, file, info, alive) {
+async function runOnce(method, file, info, alive, progress) {
   const { W, H, pitch, base } = info;
   const clip = await openClip(file), pipe = method.make(W, H, pitch, method.codec);
   const out = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target: new BufferTarget() });
@@ -180,7 +180,7 @@ async function runOnce(method, file, info, alive) {
   let done = false;
   try {
     out.addVideoTrack(pipe.src);
-    const start = performance.now();
+    let start = 0;
     await out.start();
     let prev = null, cur = null, last = null, lastSig = null, lastTop = null, converted = false, recent = [], frames = 0, t = 0;
     for await (const raw of pipe.open(clip.vt)) {
@@ -205,15 +205,18 @@ async function runOnce(method, file, info, alive) {
         const t2 = performance.now(); await pipe.add(t, cur.d);
         ms.draw += t2 - t1; ms.add += performance.now() - t2;
         t += cur.d; frames++;
+        if (frames % 10 === 0) progress(frames);
+        if (frames === SKIP) start = performance.now();
         if (frames >= MAX_FRAMES) break;
       }
       prev = cur; cur = f;
     }
-    if (frames < 10) throw new Error('動画が短すぎます');
+    if (frames < SKIP + 10) throw new Error('動画が短すぎます');
+    progress(frames, '仕上げ');
     await out.finalize();
     done = true;
     const sec = (performance.now() - start) / 1000;
-    return { sec, fps: frames / sec, frames, length: t, ms: Object.fromEntries(Object.entries(ms).map(([k, v]) => [k, v / frames])), buffer: out.target.buffer };
+    return { sec, fps: (frames - SKIP) / sec, frames, length: t, ms: Object.fromEntries(Object.entries(ms).map(([k, v]) => [k, v / frames])), buffer: out.target.buffer };
   } finally {
     if (!done) await Promise.race([out.cancel().catch(() => {}), wait(2000)]);
     clip.close();
@@ -221,10 +224,10 @@ async function runOnce(method, file, info, alive) {
   }
 }
 // 端末によっては処理が返ってこなくなることがあるので、しばらく進まなければ打ち切って次へ進む
-async function guarded(method, file, info) {
+async function guarded(method, file, info, progress) {
   const alive = { at: performance.now(), stop: false }; let timer;
   const stall = new Promise((_, no) => { timer = setInterval(() => { if (performance.now() - alive.at > STALL_MS) { alive.stop = true; no(new Error('途中で止まりました')); } }, 500); });
-  const job = runOnce(method, file, info, alive); job.catch(() => {});
+  const job = runOnce(method, file, info, alive, progress); job.catch(() => {});
   try { return await Promise.race([job, stall]); } finally { clearInterval(timer); }
 }
 
@@ -244,96 +247,168 @@ async function inspect(file) {
   } finally { clip.close(); }
 }
 async function pictures(buffer, W, H, times) {
-  const input = new Input({ source: new BlobSource(new Blob([buffer])), formats: ALL_FORMATS });
+  const input = new Input({ source: new BlobSource(new Blob([buffer])), formats: ALL_FORMATS }), used = new Set();
   try {
-    const vt = await input.getPrimaryVideoTrack(), out = [], sigCv = document.createElement('canvas'), used = new Set();
+    const vt = await input.getPrimaryVideoTrack(), sigs = [], sigCv = document.createElement('canvas');
+    let view = '';
     for await (const wc of new CanvasSink(vt, { width: W, height: H, fit: 'cover', poolSize: 1 }).canvasesAtTimestamps(times)) {
       if (!wc) continue;
       used.add(wc.canvas);
-      const view = document.createElement('canvas'); view.width = 480; view.height = Math.round(480 * H / W);
-      view.getContext('2d').drawImage(wc.canvas, 0, 0, view.width, view.height);
-      out.push({ sig: signature(wc.canvas, W, H, sigCv), view });
+      sigs.push(signature(wc.canvas, W, H, sigCv));
+      if (sigs.length !== 2) continue;
+      const c = document.createElement('canvas'); c.width = 480; c.height = Math.round(480 * H / W);
+      c.getContext('2d').drawImage(wc.canvas, 0, 0, c.width, c.height);
+      view = c.toDataURL('image/jpeg', 0.92);
     }
-    release(used);
-    return { out, color: await vt.getColorSpace(), codec: await vt.getCodecParameterString() };
-  } finally { input.dispose(); }
+    const c = await vt.getColorSpace();
+    return { sigs, view, note: `${await vt.getCodecParameterString()} ${c.primaries}/${c.transfer}/${c.matrix}/${c.fullRange ? 'full' : 'limited'}` };
+  } finally { release(used); input.dispose(); }
 }
 function compare(a, b) { // 平均の色のずれ（赤・緑・青）と、画素ごとの差
   const s = [0, 0, 0]; let abs = 0, n = 0;
-  a.forEach((p, k) => { const x = p.sig, y = b[k].sig; for (let i = 0; i < x.length; i++) { const d = y[i] - x[i]; s[i % 3] += d; abs += Math.abs(d); n++; } });
+  a.forEach((x, k) => { const y = b[k]; for (let i = 0; i < x.length; i++) { const d = y[i] - x[i]; s[i % 3] += d; abs += Math.abs(d); n++; } });
   return { shift: s.map((v) => v / (n / 3)), abs: abs / n };
 }
 
-// ---------- 画面 ----------
-let busy = false;
+// ---------- 記録。ページが落ちても残るように、進み具合は localStorage、動画と画像は IndexedDB に置く ----------
+const KEY = 'filmtsugi-speed';
+const load = () => { try { const s = JSON.parse(localStorage.getItem(KEY)); return s && s.v === 2 ? s : null; } catch (_) { return null; } };
+const save = (s) => localStorage.setItem(KEY, JSON.stringify(s));
+let dbp = null;
+const db = () => (dbp ??= new Promise((ok, no) => {
+  const r = indexedDB.open(KEY, 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('x');
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+}));
+async function store(mode, act) {
+  const tx = (await db()).transaction('x', mode), r = act(tx.objectStore('x'));
+  return new Promise((ok, no) => { tx.oncomplete = () => ok(r.result); tx.onerror = tx.onabort = () => no(tx.error || new Error('保存できませんでした')); });
+}
+const put = (k, v) => store('readwrite', (o) => o.put(v, k)), get = (k) => store('readonly', (o) => o.get(k)), wipe = () => store('readwrite', (o) => o.clear());
+
+// ---------- 進行: 1つ測るたびにページを開き直して、使ったメモリを空けてから次へ進む ----------
+// steps の状態: todo → run → ok / err / crash（run のままページが開き直されたら、途中で落ちたということ）
+const WHERE = { save: '動画の読み込み', look: '下調べ' };
+const methodOf = (id) => METHODS.find((m) => m.id === id);
+const label = (st) => WHERE[st.id] || `${st.id} ${methodOf(st.id).name}`;
+let hidden = false;
+document.addEventListener('visibilitychange', () => { if (document.hidden) hidden = true; });
+
 $('#pick').addEventListener('change', async (e) => {
   const file = e.target.files[0]; e.target.value = '';
-  if (!file || busy) return;
-  busy = true; $('#pickbox').classList.add('off'); $('#pick').disabled = true;
-  $('#result').hidden = true; $('#rows').innerHTML = ''; $('#shots').innerHTML = '';
-  let lock = null; try { lock = await navigator.wakeLock.request('screen'); } catch (_) {}
-  let hidden = false; const onHide = () => { if (document.hidden) hidden = true; }; document.addEventListener('visibilitychange', onHide);
-  try { await measure(file, () => hidden); } catch (err) { console.error(err); say('エラー: ' + (err.message || err), 0); }
-  document.removeEventListener('visibilitychange', onHide);
-  try { await lock?.release(); } catch (_) {}
-  busy = false; $('#pickbox').classList.remove('off'); $('#pick').disabled = false;
+  if (!file) return;
+  controls(true); $('#result').hidden = true; hidden = false;
+  const state = { v: 2, name: file.name, mb: file.size / 1e6, steps: [{ id: 'save', st: 'run' }, { id: 'look', st: 'todo' }] };
+  save(state); say('動画を読み込んでいます…', 0);
+  try {
+    await wipe(); await put('file', file);
+    state.steps[0].st = 'ok'; next(state);
+  } catch (err) { fail(state, state.steps[0], err); }
 });
+$('#resume').addEventListener('click', () => { const s = load(); if (s) next(s); });
+function next(state) { state.auto = true; save(state); location.reload(); }
+function controls(busy) { $('#pickbox').classList.toggle('off', busy); $('#pick').disabled = busy; $('#resume').hidden = true; }
+function fail(state, step, err) {
+  console.error(err); step.st = 'err'; step.err = err.message || String(err); save(state);
+  if (methodOf(step.id)) next(state); else finish(state, 'エラー: ' + step.err);
+}
 function say(text, p) { $('#status').textContent = text; $('#bar').style.width = Math.round(p * 100) + '%'; }
 
-async function measure(file, wasHidden) {
-  say('動画を調べています…', 0);
+async function boot() {
+  const state = load();
+  if (!state) return;
+  const auto = state.auto; state.auto = false;
+  const dead = state.steps.find((x) => x.st === 'run');
+  if (dead) { dead.st = 'crash'; if (methodOf(dead.id)) for (const x of state.steps) if (x.id === dead.id && x.st === 'todo') x.st = 'skip'; }
+  save(state);
+  const step = state.steps.find((x) => x.st === 'todo'), at = state.steps.filter((x) => x.st !== 'todo').length / Math.max(10, state.steps.length);
+  if (dead && !methodOf(dead.id)) return finish(state, `「${label(dead)}」の途中でページが落ちました。`);
+  if (!step) return finish(state, state.done ? '前回の結果です。' : '計測が終わりました。');
+  if (!auto) { // 落ちた直後に自動で続けると、また落ちたときにSafariがページを開けなくするので、押してもらう
+    say(dead ? `「${label(dead)}」の途中でページが落ちました。記録は残っています。` : '計測の途中です。', at);
+    controls(false); $('#resume').hidden = false;
+    return;
+  }
+  controls(true);
+  let lock = null; try { lock = await navigator.wakeLock.request('screen'); } catch (_) {}
+  say(step.id === 'look' ? '動画を調べています…' : `計測中… ${state.steps.indexOf(step) - 1}/${state.steps.length - 2}（${label(step)}）`, at);
+  await wait(800); // 開き直した直後は落ち着くまで待つ
+  hidden = document.hidden; step.st = 'run'; step.at = ''; save(state);
+  try {
+    const file = await get('file');
+    if (!file) throw new Error('動画の記録が見つかりません。もう一度選んでください');
+    if (step.id === 'look') await lookStep(state, file); else await runStep(state, step, file);
+  } catch (err) {
+    if (!hidden) return fail(state, step, err);
+  }
+  try { await lock?.release(); } catch (_) {}
+  if (hidden && step.id !== 'look') { // 画面を離れた回は正しくないので、測り直す
+    step.st = 'todo'; save(state); controls(false); $('#resume').hidden = false;
+    return say('途中で画面を離れたので、この回は測り直します。', at);
+  }
+  step.st = 'ok'; next(state);
+}
+async function lookStep(state, file) {
   const info = await inspect(file);
   if (info.rotated) throw new Error('横向きの情報が付いた動画は計測できません。別の動画を選んでください');
-  const list = [];
-  for (const m of METHODS) list.push({ m, runs: [], err: await canEncodeVideo(m.codec, { width: info.W, height: info.H, bitrate: QUALITY_VERY_HIGH }) ? null : 'この端末では使えません' });
-  // 熱や順番の影響が片寄らないように、行きと帰りで1回ずつ計る。最初の1回は慣らしなので数えない
-  const order = [list[0], ...list, ...[...list].reverse()];
-  for (let i = 0; i < order.length; i++) {
-    const it = order[i];
-    if (it.err) continue;
-    say(`計測中… ${i + 1}/${order.length}（${it.m.id}：${it.m.name}）`, i / order.length);
-    await wait(300);
-    try {
-      const r = await guarded(it.m, file, info);
-      if (i > 0) { if (it.runs.length) r.buffer = null; it.runs.push(r); }
-    } catch (e) { console.error(e); it.err = e.message || String(e); }
-    if (wasHidden()) throw new Error('途中で画面を離れたため、正しく計れませんでした。もう一度お願いします');
+  state.info = info; state.steps.length = 2;
+  // 熱や順番の影響が片寄らないように、行きと帰りで1回ずつ計る
+  for (const m of [...METHODS, ...[...METHODS].reverse()]) {
+    const ok = await canEncodeVideo(m.codec, { width: info.W, height: info.H, bitrate: QUALITY_VERY_HIGH });
+    state.steps.push(ok ? { id: m.id, st: 'todo' } : { id: m.id, st: 'err', err: 'この端末では使えません' });
   }
-  say('色を確認しています…', 0.97);
-  const A = list[0];
-  if (A.err) throw new Error('今のやり方で計れませんでした（' + A.err + '）');
-  const times = [0.15, 0.5, 0.85].map((k) => A.runs[0].length * k);
-  for (const it of list) if (!it.err) { it.pic = await pictures(it.runs[0].buffer, info.W, info.H, times); it.size = it.runs[0].buffer.byteLength; it.runs[0].buffer = null; it.diff = compare(A.pic.out, it.pic.out); }
-  show(list, info);
-  say('計測が終わりました。', 1);
 }
+async function runStep(state, step, file) {
+  const { W, H } = state.info, progress = (n, s = '') => { step.at = `${n}コマ目${s && ' ' + s}`; save(state); };
+  const r = await guarded(methodOf(step.id), file, state.info, progress);
+  const { buffer, ...rest } = r; Object.assign(step, rest, { size: buffer.byteLength });
+  if (hidden || await get('pic-' + step.id)) return;
+  step.at = '色の確認'; save(state);
+  await put('pic-' + step.id, await pictures(buffer, W, H, [0.15, 0.5, 0.85].map((k) => r.length * k)));
+}
+
+// ---------- 結果 ----------
 const avg = (runs, f) => runs.reduce((s, r) => s + f(r), 0) / runs.length;
-function show(list, info) {
-  const base = avg(list[0].runs, (r) => r.sec);
-  const lines = [`フィルム継ぎ 計測結果 v1`, `動画: ${info.W}x${info.H} ${info.codec} ${info.len.toFixed(1)}秒 / ${list[0].runs[0].frames}コマ`];
-  for (const { m, runs, err, pic, size, diff } of list) {
+async function finish(state, message) {
+  controls(false); say(message, 1);
+  const { info, steps } = state, lines = ['フィルム継ぎ 計測結果 v2', `動画: ${state.mb.toFixed(1)}MB` + (info ? ` ${info.W}x${info.H} ${info.codec} ${info.len.toFixed(1)}秒` : '')];
+  for (const x of steps.slice(0, 2)) if (x.st !== 'ok') lines.push(`${label(x)}: ${x.st} ${x.err || ''}`);
+  $('#rows').innerHTML = ''; $('#shots').innerHTML = ''; $('#verdict').textContent = '';
+  const runsOf = (id) => steps.filter((x) => x.id === id && x.st === 'ok');
+  const base = runsOf('A').length ? avg(runsOf('A'), (r) => r.sec) : null, picA = info && await get('pic-A').catch(() => null);
+  let top = null;
+  for (const m of info ? METHODS : []) {
+    const runs = runsOf(m.id), bad = steps.find((x) => x.id === m.id && (x.st === 'crash' || x.st === 'err'));
+    const why = bad && (bad.st === 'crash' ? `ページが落ちた（${bad.at || '開始直後'}）` : bad.err);
     const tr = document.createElement('tr'), cell = (s) => { const td = document.createElement('td'); td.textContent = s; tr.append(td); };
-    cell(`${m.id}　${m.name}`);
-    if (err) { cell('—'); cell('—'); cell(err); lines.push(`${m.id} ${m.name}: ${err}`); $('#rows').append(tr); continue; }
-    const sec = avg(runs, (r) => r.sec), x = base / sec, mb = size / 1e6, off = Math.max(...diff.shift.map(Math.abs));
-    cell(sec.toFixed(1) + '秒'); cell(m.id === 'A' ? '基準' : x.toFixed(2) + '倍'); cell(mb.toFixed(1) + 'MB'); $('#rows').append(tr);
-    const c = pic.color;
-    lines.push(`${m.id} ${m.name}: ${runs.map((r) => r.sec.toFixed(2)).join(' / ')}秒 (${avg(runs, (r) => r.fps).toFixed(1)}コマ/秒, ${x.toFixed(2)}倍) ${mb.toFixed(2)}MB`,
-      `   1コマの内訳ms 調べる${avg(runs, (r) => r.ms.look).toFixed(1)} 描く${avg(runs, (r) => r.ms.draw).toFixed(1)} 渡す${avg(runs, (r) => r.ms.add).toFixed(1)}`,
-      `   色の差 赤緑青[${diff.shift.map((v) => v.toFixed(2)).join(', ')}] 画素${diff.abs.toFixed(2)} | ${pic.codec} ${c.primaries}/${c.transfer}/${c.matrix}/${c.fullRange ? 'full' : 'limited'}`);
-    const fig = document.createElement('figure'), cap = document.createElement('figcaption');
-    cap.textContent = `${m.id}　${m.name}` + (m.id === 'A' ? '' : off < 1.5 ? '（色はほぼ同じ）' : `（色のずれ 最大${off.toFixed(1)}）`);
-    fig.append(pic.out[1].view, cap); $('#shots').append(fig);
+    cell(`${m.id}　${m.name}`); $('#rows').append(tr);
+    if (bad) lines.push(`${m.id} ${m.name}: ${why}`);
+    if (!runs.length) { cell('—'); cell('—'); cell(why || '—'); continue; }
+    const sec = avg(runs, (r) => r.sec), x = base && base / sec, pic = await get('pic-' + m.id).catch(() => null);
+    cell(sec.toFixed(1) + '秒'); cell(m.id === 'A' ? '基準' : x ? x.toFixed(2) + '倍' : '—'); cell((runs[0].size / 1e6).toFixed(1) + 'MB');
+    if (!bad && (!top || sec < top.sec)) top = { sec, m };
+    lines.push(`${m.id} ${m.name}: ${runs.map((r) => r.sec.toFixed(2)).join(' / ')}秒 ${runs[0].frames - SKIP}コマ (${avg(runs, (r) => r.fps).toFixed(1)}コマ/秒${x ? `, ${x.toFixed(2)}倍` : ''}) ${(runs[0].size / 1e6).toFixed(2)}MB`,
+      `   1コマの内訳ms 調べる${avg(runs, (r) => r.ms.look).toFixed(1)} 描く${avg(runs, (r) => r.ms.draw).toFixed(1)} 渡す${avg(runs, (r) => r.ms.add).toFixed(1)}`);
+    if (!pic) continue;
+    let cap = `${m.id}　${m.name}`;
+    if (picA && m.id !== 'A') {
+      const d = compare(picA.sigs, pic.sigs), off = Math.max(...d.shift.map(Math.abs));
+      cap += off < 1.5 ? '（色はほぼ同じ）' : `（色のずれ 最大${off.toFixed(1)}）`;
+      lines.push(`   色の差 赤緑青[${d.shift.map((v) => v.toFixed(2)).join(', ')}] 画素${d.abs.toFixed(2)}`);
+    }
+    lines.push('   ' + pic.note);
+    const fig = document.createElement('figure'), img = new Image(), c = document.createElement('figcaption');
+    img.src = pic.view; img.alt = cap; c.textContent = cap; fig.append(img, c); $('#shots').append(fig);
   }
+  if (top && base) { const g = base / top.sec; $('#verdict').textContent = g < 1.1 ? '今のやり方より、はっきり速いものはありませんでした。' : `いちばん速いのは「${top.m.name}」で、今の約${g.toFixed(1)}倍の速さでした。`; }
   lines.push(navigator.userAgent);
-  $('#text').value = lines.join('\n');
-  const ok = list.filter((i) => !i.err), top = ok.reduce((a, b) => (avg(b.runs, (r) => r.sec) < avg(a.runs, (r) => r.sec) ? b : a));
-  const gain = base / avg(top.runs, (r) => r.sec);
-  $('#verdict').textContent = gain < 1.1 ? 'どのやり方も、速さはほとんど変わりませんでした。' : `いちばん速いのは「${top.m.name}」で、今の約${gain.toFixed(1)}倍の速さでした。`;
-  $('#result').hidden = false; $('#result').scrollIntoView({ block: 'start' });
+  $('#text').value = lines.join('\n'); $('#result').hidden = false;
+  state.done = true; save(state);
+  await store('readwrite', (o) => o.delete('file')).catch(() => {}); // 動画の写しはもう要らないので消す
 }
 $('#copy').addEventListener('click', async () => {
   const t = $('#text');
   try { await navigator.clipboard.writeText(t.value); } catch (_) { t.focus(); t.select(); document.execCommand('copy'); }
   $('#copy').textContent = 'コピーしました'; setTimeout(() => { $('#copy').textContent = '結果をコピー'; }, 2000);
 });
+boot();

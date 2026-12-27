@@ -30,7 +30,7 @@ th,td{text-align:right;padding:10px 4px;border-bottom:1px solid var(--line)} th{
 th:first-child,td:first-child{text-align:left}
 td:nth-child(2),td:nth-child(3){white-space:nowrap}
 #shots{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-figure{margin:0} figure canvas{width:100%;border-radius:8px;display:block} figcaption{font-size:13px;color:var(--dim);margin-top:4px}
+figure{margin:0} figure img{width:100%;border-radius:8px;display:block} figcaption{font-size:13px;color:var(--dim);margin-top:4px}
 textarea{width:100%;height:180px;background:var(--card);color:var(--dim);border:1px solid var(--line);border-radius:12px;padding:12px;font:12px/1.5 ui-monospace,Menlo,monospace;margin-bottom:12px}
 </style>
 </head>
@@ -39,11 +39,13 @@ textarea{width:100%;height:180px;background:var(--card);color:var(--dim);border:
   <h1>書き出しの速さを比べる</h1>
   <p>Dehancerの動画を1本選ぶと、4通りのやり方で順番に書き出して、速さと色を比べます。</p>
   <ul>
-    <li>7秒くらいより長い動画がおすすめです（はじめの120コマを使います）。</li>
-    <li>終わるまで、この画面を開いたままにしてください。</li>
+    <li>5秒くらいより長い動画がおすすめです（はじめの90コマを使います）。</li>
+    <li>終わるまで、この画面を開いたままにしてください。1つ測るたびに画面が開き直りますが、そのまま待っていれば進みます。</li>
+    <li>もし途中で落ちたら、同じページをもう一度開いてください。続きから測れます。</li>
     <li>動画はこのiPhoneの中だけで処理し、どこにも送りません。</li>
   </ul>
   <label id="pickbox" class="btn">動画を選んで計測する<input id="pick" type="file" accept="video/*,.mov,.mp4"></label>
+  <button id="resume" class="btn" type="button" style="margin-top:12px" hidden>続きを測る</button>
   <div class="prog"><div id="bar"></div></div>
   <p id="status" role="status"></p>
   <section id="result" hidden>
