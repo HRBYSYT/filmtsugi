@@ -10,7 +10,7 @@
 
 ## ファイル
 
-- `web/src/` … アプリのソース（`app.js`, `index.html`）
+- `web/src/` … アプリのソース（`app.js`, `index.html`。`raw.js` は速い書き出しの中身）
 - `web/build.sh` … `docs/` に公開用の一式を作る（GitHub Pages はここを配信）（`npm install` のあと実行）
 - `web/sw.src.js` … オフライン用。公開するたびに先頭の `VERSION` を1つ上げる（上げないとiPhone側で更新が遅れる。番号は画面のいちばん下に出る）
 - `web/src/speed.*`, `web/build-speed.sh` … 書き出しの速さを端末で比べる計測ページ（`docs/speed.html`）を作る

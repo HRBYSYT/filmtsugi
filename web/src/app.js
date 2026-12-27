@@ -3,6 +3,7 @@ import {
   Output, Mp4OutputFormat, BufferTarget, StreamTarget, CanvasSource, AudioBufferSource,
   QUALITY_VERY_HIGH, getFirstEncodableVideoCodec, getFirstEncodableAudioCodec,
 } from 'mediabunny';
+import { rawKind, rawPipe } from './raw.js';
 
 const $ = (s) => document.querySelector(s);
 const clips = []; // {id, file, name, thumb, dur}
@@ -668,6 +669,7 @@ async function stitch(swap, shift, cleanup) {
   const med = (arr) => { const v = [...arr].sort((x, y) => x - y); return v[v.length >> 1]; };
   const pitches = [];
   const samples = []; // [クリップ番号, 行の明るさ]
+  let kind; // 画像に変えずに直接つなげる形式。全部の動画で同じときだけ使う
   for (let ci = 0; ci < list.length; ci++) {
     const clip = await openClip(list[ci].file);
     try {
@@ -675,6 +677,10 @@ async function stitch(swap, shift, cleanup) {
       const first = await vt.getFirstTimestamp(), len = await vt.computeDuration() - first;
       inputs.push({ file: list[ci].file, first, len, audio: !!at, audioOK: at ? await at.canDecode() : false });
       if (ci === 0) { W = vt.displayWidth; H = vt.displayHeight; }
+      if (ci === 0 || kind) {
+        const k = await rawKind(vt, first).catch((e) => { console.warn(e); return null; });
+        kind = ci === 0 || k === kind ? k : null;
+      }
       const r = await survey(vt, first, len, W, H, scratch);
       pitches.push(...r.pitches);
       for (const m of r.profiles) samples.push([ci, m]);
@@ -724,12 +730,10 @@ async function stitch(swap, shift, cleanup) {
     target: disk ? disk.target : new BufferTarget(),
   });
   cleanup.push(() => finished || out.cancel());
-  const canvas = document.createElement('canvas');
-  canvas.width = W; canvas.height = H;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  const smallCv = document.createElement('canvas');
-  const vsrc = new CanvasSource(canvas, { codec: vcodec, bitrate: QUALITY_VERY_HIGH });
-  out.addVideoTrack(vsrc);
+  // 書き出し本体。直接つなげない動画（大きさや向きが違うものが混ざっているなど）は、キャンバスに描いてつなぐ
+  const pipe = kind ? rawPipe(kind, pitch, vcodec) : canvasPipe(W, H, pitch, vcodec);
+  cleanup.push(() => pipe.close());
+  out.addVideoTrack(pipe.src);
   const hasAudio = inputs.some((it) => it.audio);
   const acodec = hasAudio ? await getFirstEncodableAudioCodec(['aac', 'opus'], { numberOfChannels: 2, sampleRate: R }) : null;
   let asrc = null;
@@ -753,31 +757,25 @@ async function stitch(swap, shift, cleanup) {
     audioT = until;
   };
 
-  // 全クリップのコマを1本のフィルムとして順に流す。使い回すキャンバスは4枚
-  const pool = Array.from({ length: 4 }, () => { const c = document.createElement('canvas'); c.width = W; c.height = H; return c; });
-  cleanup.push(() => release([canvas, ...pool]));
-  let pi = 0;
+  // 全クリップのコマを1本のフィルムとして順に流す
   let lastTop = null, lastSig = null, last = null, dropped = 0;
   let dedupeCi = -1, converted = false, recent = [];
-  const sigCv = document.createElement('canvas');
   async function* stream() {
     for (let ci = 0; ci < inputs.length; ci++) {
-      const clip = await openClip(inputs[ci].file), used = new Set();
+      const clip = await openClip(inputs[ci].file);
       try {
-        yield* frames(ci, new CanvasSink(clip.vt, { width: W, height: H, fit: 'cover', poolSize: 2 }), used);
+        yield* frames(ci, pipe.open(clip.vt));
       } finally {
         clip.close();
-        release(used);
       }
     }
   }
-  async function* frames(ci, sink, used) {
-    for await (const wc of sink.canvases()) {
-      used.add(wc.canvas);
+  async function* frames(ci, source) {
+    for await (const wc of source) {
       const d = wc.duration > 0 ? wc.duration : 1 / 30;
       // 写真アプリが30fpsなどに変換すると、同じコマが続く。
       // 同じコマは捨てて、直前のコマを長く見せる（元のコマ送りに戻す）
-      const sig = signature(wc.canvas, W, H, sigCv);
+      const sig = await pipe.look(wc);
       if (dedupeCi !== ci) { dedupeCi = ci; converted = false; recent = []; }
       const diff = lastSig && last && last.ci === ci ? frameDiff(sig, lastSig) : null;
       let dup = false;
@@ -797,15 +795,14 @@ async function stitch(swap, shift, cleanup) {
         continue;
       }
       lastSig = sig;
-      const cv = pool[pi++ % pool.length];
-      cv.getContext('2d').drawImage(wc.canvas, 0, 0, W, H);
+      const { cv, profile, black } = pipe.keep(wc);
       let top = null;
       if (filmOK) {
         const wide = lastTop == null || (last && last.ci !== ci);
-        top = trackTop(rowProfile(cv, W, H, scratch), H, pitch, bases[ci], wide ? bases[ci] : lastTop);
+        top = trackTop(profile, H, pitch, bases[ci], wide ? bases[ci] : lastTop);
         lastTop = top;
       }
-      last = { cv, d, ci, top, black: filmOK && top != null ? gapColor(cv, W, H, smallCv) : null };
+      last = { cv, d, ci, top, black };
       yield last;
     }
   }
@@ -813,14 +810,14 @@ async function stitch(swap, shift, cleanup) {
   const totalDur = inputs.reduce((s, it) => s + it.len, 0);
   let t = 0, seen = 0, skippedHead = false;
   const emit = async (prev, cur, next) => {
-    ctx.drawImage(cur.cv, 0, 0, W, H);
+    pipe.draw(cur);
     if (filmOK && cur.top != null) {
       const up = swap ? next : prev, down = swap ? prev : next;
       // 上に見えるコマ: 1コマずらし中は常に、そうでなければ別のクリップのときだけ差し替える
-      if (up && up.top != null && (doShift || up.ci !== cur.ci)) drawAbove(ctx, W, pitch, cur.top, up.cv, up.top, blackShift(cur, up));
-      if (down && down.top != null && (doShift || down.ci !== cur.ci)) drawBelow(ctx, W, H, pitch, cur.top, down.cv, down.top, blackShift(cur, down));
+      if (up && up.top != null && (doShift || up.ci !== cur.ci)) pipe.above(cur.top, up.cv, up.top, blackShift(cur, up));
+      if (down && down.top != null && (doShift || down.ci !== cur.ci)) pipe.below(cur.top, down.cv, down.top, blackShift(cur, down));
     }
-    await vsrc.add(t, cur.d);
+    await pipe.add(t, cur.d);
     t += cur.d;
     if (feeder && t - audioT >= 0.5) await pushAudio(t);
     setStatus(`映像 ${cur.ci + 1}/${inputs.length} を処理中… ${Math.round(seen)}/${Math.round(totalDur)} 秒${where}`, Math.min(0.98, seen / totalDur));
@@ -917,6 +914,34 @@ function gapColor(cv, W, H, small) {
   return ch.map((v) => { v.sort((x, y) => x - y); return v[v.length >> 1]; });
 }
 const blackShift = (cur, nb) => cur.black && nb.black ? [0, 1, 2].map((k) => Math.round(cur.black[k] - nb.black[k])) : null;
+
+// ---------- キャンバスに描いてつなぐ（直接つなげない動画のとき用。raw.js の rawPipe と同じ使い方） ----------
+function canvasPipe(W, H, pitch, codec) {
+  const mk = () => { const c = document.createElement('canvas'); c.width = W; c.height = H; return c; };
+  const canvas = mk(), pool = Array.from({ length: 4 }, mk), used = []; // 使い回すキャンバスは4枚
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const scratch = document.createElement('canvas'), small = document.createElement('canvas'), sigCv = document.createElement('canvas');
+  const src = new CanvasSource(canvas, { codec, bitrate: QUALITY_VERY_HIGH });
+  let pi = 0;
+  return {
+    src,
+    open: (vt) => new CanvasSink(vt, { width: W, height: H, fit: 'cover', poolSize: 2 }).canvases(),
+    look(wc) {
+      if (!used.includes(wc.canvas) && used.push(wc.canvas) > 2) release([used.shift()]); // 前の動画で使ったものは空にする
+      return signature(wc.canvas, W, H, sigCv);
+    },
+    keep(wc) {
+      const cv = pool[pi++ % pool.length];
+      cv.getContext('2d').drawImage(wc.canvas, 0, 0, W, H);
+      return { cv, profile: rowProfile(cv, W, H, scratch), black: gapColor(cv, W, H, small) };
+    },
+    draw(cur) { ctx.drawImage(cur.cv, 0, 0, W, H); },
+    above(top, nb, nbTop, shift) { drawAbove(ctx, W, pitch, top, nb, nbTop, shift); },
+    below(top, nb, nbTop, shift) { drawBelow(ctx, W, H, pitch, top, nb, nbTop, shift); },
+    add: (t, d) => src.add(t, d),
+    close() { release([canvas, ...pool, ...used]); },
+  };
+}
 
 // ---------- 保存 ----------
 // 大きい動画は、共有シートに渡すときにSafariがメモリに読み込んで落ちることがある。
