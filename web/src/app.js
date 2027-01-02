@@ -24,30 +24,83 @@ function setStatus(msg, p) {
 }
 
 // ---------- クリップの追加・並べ替え ----------
+// 選んだ動画はまず全部一覧に並べ、1本ずつ順番に読み込む。途中で追加したら、列の後ろにつなぐ
+const queue = [];
+let reading = false, total = 0, done = 0, failed = 0;
 async function addFiles(files) {
   for (const file of files) {
     const c = { id: nextId++, file, name: file.name, thumb: null, dur: null, err: null };
     clips.push(c);
-    render();
-    try {
-      const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
-      const vt = await input.getPrimaryVideoTrack();
-      if (!vt) throw new Error('映像トラックがありません');
-      if (!(await vt.canDecode())) throw new Error('この端末では読めない形式です');
-      c.dur = await vt.computeDuration();
-      const shot = await shotDate(input, file);
-      c.shot = shot.day; c.clock = shot.clock; c.at = shot.at;
-      const sink = new CanvasSink(vt, { width: 240 });
-      const w = await sink.getCanvas(await vt.getFirstTimestamp());
-      c.thumb = await toDataURL(w.canvas);
-      input.dispose();
-    } catch (e) {
-      c.err = e.message || String(e);
+    queue.push(c);
+  }
+  total += files.length;
+  render();
+  if (reading) { showLoading(); return; }
+  reading = true;
+  while (queue.length) {
+    showLoading();
+    const c = queue.shift();
+    if (clips.includes(c)) { // 待っている間に削除された動画は飛ばす
+      await readClip(c);
+      if (c.err) failed++;
+      renderRow(c);
     }
-    render();
+    done++;
+  }
+  reading = false;
+  const bad = failed ? `${failed}本は読めませんでした。一覧から削除してください。` : '';
+  toast(bad || `${total}本の取り込みが終わりました`, { bar: 1 });
+  total = done = failed = 0;
+  toastTimer = setTimeout(waiting ? showWaiting : hideToast, bad ? 8000 : 2500); // 次に選んだ分をまだ待っていれば、待ちの表示に戻す
+}
+async function readClip(c) {
+  const { file } = c;
+  try {
+    const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+    const vt = await input.getPrimaryVideoTrack();
+    if (!vt) throw new Error('映像トラックがありません');
+    if (!(await vt.canDecode())) throw new Error('この端末では読めない形式です');
+    const dur = await vt.computeDuration();
+    const shot = await shotDate(input, file);
+    c.shot = shot.day; c.clock = shot.clock; c.at = shot.at;
+    const sink = new CanvasSink(vt, { width: 240 });
+    const w = await sink.getCanvas(await vt.getFirstTimestamp());
+    c.thumb = await toDataURL(w.canvas);
+    c.dur = dur;
+    input.dispose();
+  } catch (e) {
+    c.err = e.message || String(e);
   }
 }
 
+// ---------- 取り込み中の表示（画面の下に出しっぱなしにする） ----------
+let toastTimer = 0;
+function toast(text, { spin = false, bar = null, sub = '', close = false } = {}) {
+  clearTimeout(toastTimer);
+  $('#toast').hidden = false;
+  $('#toasttext').textContent = text;
+  $('#toastsub').textContent = sub;
+  $('#spin').hidden = !spin;
+  $('#toastclose').hidden = !close;
+  $('#toastbar').hidden = bar == null;
+  $('#toastbar i').style.width = Math.round((bar || 0) * 100) + '%';
+}
+function hideToast() { clearTimeout(toastTimer); $('#toast').hidden = true; }
+function showLoading() { toast(`読み込んでいます… ${Math.min(done + 1, total)} / ${total}本`, { spin: true, bar: done / total }); }
+
+// 写真を選び終えてから動画が届くまでは、iPhoneが変換していて、アプリには何も知らされない。
+// 選ぶ画面を開いた時点で案内を出しておくと、画面が閉じたときに見える
+let waiting = false;
+function showWaiting() {
+  toast('動画が届くのを待っています…', { spin: true, close: true, sub: 'iPhoneが動画を準備しています。本数が多いと数分かかることがあります。この画面のままお待ちください。' });
+}
+function stopWaiting() {
+  waiting = false;
+  if (!reading) hideToast();
+}
+$('#pick').addEventListener('click', () => { waiting = true; if (!reading) showWaiting(); });
+$('#pick').addEventListener('cancel', stopWaiting);
+$('#toastclose').addEventListener('click', stopWaiting);
 
 // ---------- 撮影日時 ----------
 // 返すもの: day 撮影日 / clock 撮影時刻（表示用） / at 並べ替え用の時刻（ミリ秒。はっきりしないときは null）
@@ -115,9 +168,7 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
 
-function render() {
-  if (drag) return; // 並べ替えの途中で一覧を作り直すと掴んだ行が消える。指を離したときに描き直す
-  listEl.innerHTML = clips.map((c, i) => `
+const rowHtml = (c, i) => `
     <li data-id="${c.id}">
       <span class="num">${i + 1}</span>
       <span class="thumb" data-grip>${c.thumb ? `<img src="${c.thumb}" alt="">` : ''}</span>
@@ -129,11 +180,24 @@ function render() {
         <button class="ic" data-act="del" aria-label="削除">×</button>
         <span class="ic grip" data-grip aria-hidden="true">≡</span>
       </span>
-    </li>`).join('');
+    </li>`;
+// 1行だけ描き直す（本数が多いときに、1本読むたびに全部を作り直さない）
+function renderRow(c) {
+  if (drag) return; // 指を離したときに全部描き直す
+  const i = clips.indexOf(c);
+  if (i >= 0) listEl.children[i].outerHTML = rowHtml(c, i);
+  renderButtons();
+}
+function render() {
+  if (drag) return; // 並べ替えの途中で一覧を作り直すと掴んだ行が消える。指を離したときに描き直す
+  listEl.innerHTML = clips.map(rowHtml).join('');
+  $('#sortnote').textContent = '';
+  renderButtons();
+}
+function renderButtons() {
   $('#empty').hidden = clips.length > 0;
   $('#sort').hidden = clips.length < 2;
   $('#sort').disabled = clips.some((c) => !c.err && c.dur == null); // 読み込みが終わってから
-  $('#sortnote').textContent = '';
   const single = clips.length === 1;
   const shiftOn = $('#shift').checked;
   // 1本だけのときは「1コマずらし」だけをする
@@ -229,6 +293,7 @@ listEl.addEventListener('pointercancel', endDrag);
 $('#shift').addEventListener('change', render);
 
 $('#pick').addEventListener('change', (e) => {
+  waiting = false;
   addFiles([...e.target.files]);
   e.target.value = '';
 });
